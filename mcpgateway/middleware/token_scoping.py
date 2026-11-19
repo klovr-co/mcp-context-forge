@@ -163,6 +163,12 @@ _PERMISSION_PATTERNS: List[Tuple[str, Pattern[str], str]] = [
     # OAuth per-caller access token retrieval (GET /oauth/token/{gateway_id}); returns a
     # live bearer token, so it requires gateways.token_read.
     ("GET", re.compile(r"^/oauth/token(?:$|/)"), Permissions.GATEWAYS_TOKEN_READ),
+    # Starting a person's own sign-in to a gateway, and signing them out of it again
+    # (DELETE /oauth/tokens/{gateway_id}, carried as a separate patch). Both handlers check
+    # gateway-level access themselves; without these entries a token with a permission list
+    # is default-denied here, so a backend had to mint sign-in tokens with no list at all.
+    ("GET", re.compile(r"^/oauth/authorize/[^/]+(?:$|/)"), Permissions.GATEWAYS_READ),
+    ("DELETE", re.compile(r"^/oauth/tokens/[^/]+(?:$|/)"), Permissions.GATEWAYS_READ),
     # OAuth DCR registered-client management (oauth_router, prefix="/oauth").
     # Registered clients are global rows with no team column, so these map to
     # admin-category permissions; the handlers additionally require an
