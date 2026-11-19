@@ -72,6 +72,8 @@ _state_lock = asyncio.Lock()
 
 # State TTL in seconds (5 minutes)
 STATE_TTL_SECONDS = 300
+# Prefix of the state token of a sign-in that an app started for a person (``return_to_app``).
+APP_SIGNIN_STATE_PREFIX = "app."
 
 # Redis client for distributed state storage (uses shared factory)
 _redis_client: Optional[Any] = None
@@ -1264,7 +1266,15 @@ class OAuthManager:
         return {**credentials, "redirect_uri": resolved}
 
     async def initiate_authorization_code_flow(
-        self, gateway_id: str, credentials: Dict[str, Any], app_user_email: str = None, popup: bool = False, default_redirect_uri: Optional[str] = None, *, browser_binding: str
+        self,
+        gateway_id: str,
+        credentials: Dict[str, Any],
+        app_user_email: str = None,
+        popup: bool = False,
+        default_redirect_uri: Optional[str] = None,
+        return_to_app: bool = False,
+        *,
+        browser_binding: Optional[str],
     ) -> Dict[str, str]:
         """Initiate Authorization Code flow with PKCE and return authorization URL.
 
@@ -1274,7 +1284,11 @@ class OAuthManager:
             app_user_email: ContextForge user email to associate with tokens
             popup: When True, the state token is prefixed with ``popup.`` so the
                 callback endpoint knows to respond with postMessage instead of HTML.
-            browser_binding: Browser transaction secret whose digest binds the callback.
+            browser_binding: Browser transaction secret whose digest binds the callback. None for a
+                sign-in an app started for a person with ``return_to_app``: its server asked for the
+                authorization URL, so no browser was there to hold the secret.
+            return_to_app: When True (and not popup), the state token is prefixed with ``app.`` so the
+                callback sends the person back to the app that started the sign-in.
             default_redirect_uri: Fallback used by :meth:`_apply_default_redirect_uri` when
                 *credentials* carries no ``redirect_uri`` (defence-in-depth; today's router
                 caller already resolves one before DCR runs, so this is normally a no-op).
@@ -1289,6 +1303,8 @@ class OAuthManager:
 
         # Generate state parameter with user context for CSRF protection
         state = self._generate_state(gateway_id, app_user_email, popup=popup)
+        if return_to_app and not popup:
+            state = f"{APP_SIGNIN_STATE_PREFIX}{state}"
 
         # Extract team_id from TokenStorageService user_context
         # AUTHORITY DECISION: For multi-team tokens, use teams[0] as the effective team
@@ -1319,7 +1335,7 @@ class OAuthManager:
                 app_user_email=app_user_email,
                 redirect_uri=credentials.get("redirect_uri"),
                 team_id=team_id,
-                browser_binding_hash=hashlib.sha256(browser_binding.encode()).hexdigest(),
+                browser_binding_hash=hashlib.sha256(browser_binding.encode()).hexdigest() if browser_binding else None,
             )
 
         # Generate authorization URL with PKCE
@@ -1988,6 +2004,9 @@ class OAuthManager:
         """
         context = await self._validate_and_retrieve_state(gateway_id, state)
         expected = context.get("browser_binding_hash") if context else None
+        if context and expected is None and state.startswith(APP_SIGNIN_STATE_PREFIX):
+            # Started by an app's server for a person (return_to_app): stored with no browser secret to match.
+            return context
         if not browser_binding or len(browser_binding) > 128 or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
             raise OAuthError("Invalid authorization transaction; restart authorization", error_code="invalid_state")
         actual = hashlib.sha256(browser_binding.encode()).hexdigest()
