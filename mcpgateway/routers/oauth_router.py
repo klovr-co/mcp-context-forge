@@ -2331,3 +2331,204 @@ async def delete_registered_client(client_id: str, request: Request, current_use
         logger.error(f"Failed to delete registered client {client_id}: {e}")
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to delete registered client")
+
+
+# ============================================================================
+# The caller's own tools: what their own login reaches, saved nowhere
+# ============================================================================
+
+# The whole answer (a renewal and the upstream listing) must come back before a caller's usual 15-second wait.
+OWN_TOOLS_TIMEOUT_SECONDS = 12.0
+
+
+def _own_tools_failure(exc: BaseException) -> Dict[str, Any]:
+    """Name an upstream failure. Only an upstream that refused the token itself (401, or an explicit invalid_token)
+    says the login needs signing in again; anything else says the server didn't answer, never that the login is bad.
+
+    Args:
+        exc: What listing the upstream's tools raised.
+
+    Returns:
+        A ``needs_sign_in`` or ``no_answer`` answer.
+    """
+    # Third-Party
+    import httpx  # pylint: disable=import-outside-toplevel
+    import httpx2  # pylint: disable=import-outside-toplevel
+    from mcp.shared.exceptions import MCPError  # pylint: disable=import-outside-toplevel
+
+    # First-Party
+    from mcpgateway.utils.oauth_errors import response_oauth_code  # pylint: disable=import-outside-toplevel
+
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:  # pylint: disable=no-member
+        exc = exc.exceptions[0]  # pylint: disable=no-member
+    if isinstance(exc, (httpx.HTTPStatusError, httpx2.HTTPStatusError)):
+        status = exc.response.status_code
+        try:
+            code = response_oauth_code(exc.response)
+        except Exception:  # an unread or odd body names no code
+            code = None
+        if status == 401 or code == "invalid_token":
+            return {"status": "needs_sign_in", "reason": "rejected", "upstream_status": status}
+        return {"status": "no_answer", "reason": "refused", "upstream_status": status}
+    if isinstance(exc, MCPError) and isinstance(exc.error.data, dict) and exc.error.data.get("error") == "invalid_token":
+        return {"status": "needs_sign_in", "reason": "rejected"}
+    if isinstance(exc, TimeoutError):
+        return {"status": "no_answer", "reason": "timeout"}
+    if isinstance(exc, (httpx.RequestError, httpx2.RequestError, OSError)):
+        return {"status": "no_answer", "reason": "unreachable"}
+    return {"status": "no_answer", "reason": "error"}
+
+
+def _holds_refresh_token(db: Session, gateway_id: str, email: str) -> bool:
+    """Whether the caller's stored login can still be renewed. Only the database backend can say; any other
+    backend answers True, so a login is never blamed on a guess.
+
+    Args:
+        db: Database session.
+        gateway_id: The gateway.
+        email: The caller's email.
+
+    Returns:
+        False only when the stored login has no refresh token.
+    """
+    if settings.oauth_token_backend != "database":
+        return True
+    # First-Party
+    from mcpgateway.db import OAuthToken  # pylint: disable=import-outside-toplevel
+
+    row = db.execute(select(OAuthToken.refresh_token).where(OAuthToken.gateway_id == gateway_id, OAuthToken.app_user_email == email)).first()
+    return row is not None and bool(row[0])
+
+
+async def _unrenewed_login(db: Session, token_storage: TokenStorageService, gateway_id: str, email: str) -> Dict[str, Any]:
+    """Why a stored login gave no usable token. It needs signing in again when the connector refused its refresh
+    token (Dock then drops the login) or it ran out with nothing to renew it; a renewal that failed for another
+    reason (the connector's sign-in server down for a moment) keeps the login and only says so.
+
+    Args:
+        db: Database session.
+        token_storage: The caller's token storage.
+        gateway_id: The gateway.
+        email: The caller's email.
+
+    Returns:
+        A ``needs_sign_in`` or ``no_answer`` answer.
+    """
+    try:
+        after = await token_storage.get_token_info(gateway_id, email)
+        renewable = _holds_refresh_token(db, gateway_id, email)
+    except Exception as e:
+        logger.error("Own tools: could not read the login for gateway=%s user=%s: %s", SecurityValidator.sanitize_log_message(gateway_id), email, e)
+        return {"status": "no_answer", "reason": "token_storage"}
+    if after is None or (after.get("status") != "valid" and not renewable):
+        return {"status": "needs_sign_in", "reason": "expired"}
+    return {"status": "no_answer", "reason": "refresh_failed"}
+
+
+async def _list_own_tools(db: Session, gateway: Gateway, current_user: Any, email: str) -> Dict[str, Any]:
+    """List the upstream's tools with the caller's own stored login, renewing it first if it is due, as a tool
+    call would. Writes nothing but that renewal: the gateway's saved tools stay as they are.
+
+    Args:
+        db: Database session.
+        gateway: An authorization_code OAuth gateway the caller may see.
+        current_user: The caller.
+        email: The caller's email.
+
+    Returns:
+        The answer, without its gateway id.
+    """
+    # First-Party
+    from mcpgateway.services.gateway_service import GatewayService  # pylint: disable=import-outside-toplevel
+    from mcpgateway.services.token_validation_service import validate_oauth_token_claims  # pylint: disable=import-outside-toplevel
+
+    token_storage = TokenStorageService(db, _build_user_context(current_user))
+    try:
+        before = await token_storage.get_token_info(gateway.id, email)
+    except Exception as e:
+        logger.error("Own tools: could not read the login for gateway=%s user=%s: %s", SecurityValidator.sanitize_log_message(gateway.id), email, e)
+        return {"status": "no_answer", "reason": "token_storage"}
+    if before is None:
+        return {"status": "needs_sign_in", "reason": "missing"}
+    login = {"login_updated_at": before.get("updated_at")}
+    try:
+        async with asyncio.timeout(OWN_TOOLS_TIMEOUT_SECONDS):
+            access_token = await token_storage.get_user_token(gateway.id, email)
+            if not access_token:
+                return {**await _unrenewed_login(db, token_storage, gateway.id, email), **login}
+            # The same check a tool call makes before it forwards a login.
+            learned_aud, _ = await token_storage.get_user_learned_audience(gateway.id, email)
+            claims = validate_oauth_token_claims(access_token=access_token, oauth_config=gateway.oauth_config, gateway_url=gateway.url, gateway_name=gateway.name, learned_aud=learned_aud)
+            if claims.blocking_errors:
+                return {"status": "no_answer", "reason": "blocked", **login}
+            authentication = {"Authorization": f"Bearer {access_token}"}
+            service = GatewayService()
+            if str(gateway.transport).upper() == "SSE":
+                _, tools, _, _, skipped, _ = await service._connect_to_sse_server_without_validation(gateway.url, authentication)  # pylint: disable=protected-access
+            else:
+                _, tools, _, _, skipped, _ = await service.connect_to_streamablehttp_server(gateway.url, authentication, include_prompts=False, include_resources=False)
+    except Exception as exc:  # TimeoutError included
+        answer = _own_tools_failure(exc)
+        logger.info("Own tools for gateway=%s user=%s: %s", SecurityValidator.sanitize_log_message(gateway.id), email, answer)
+        return {**answer, **login}
+    listed = [{"name": t.name, "title": t.title, "description": t.description or "", "annotations": t.annotations or {}} for t in tools]
+    return {"status": "ok", "tools": listed, "skipped": len(skipped or []), **login}
+
+
+@oauth_router.get("/tools/{gateway_id}")
+@require_permission(Permissions.GATEWAYS_READ)
+async def list_own_tools(
+    gateway_id: str,
+    request: Request,
+    current_user: dict = Depends(get_current_user_with_permissions),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """The tools the caller's own login reaches on an OAuth (authorization_code) gateway, listed live from the
+    upstream and saved nowhere.
+
+    The gateway keeps one saved tool list, written by whoever signed in or refreshed last. People who sign in
+    to the same gateway as different accounts can reach different tools, and this answers for the caller's own
+    account without touching that saved list. It is also a real test of the caller's login: a login the upstream
+    refuses comes back as ``needs_sign_in``, never as an empty list.
+
+    Only ever the caller's own login, derived from the authenticated identity, never a client-supplied user.
+
+    ``status`` is one of:
+
+    * ``ok``: ``tools`` (each ``name``, ``title``, ``description``, ``annotations``) and ``skipped``, the
+      number of listed tools the gateway can't accept (it would not save them either).
+    * ``needs_sign_in``: ``reason`` is ``missing`` (no login stored), ``expired`` (the connector refused its
+      refresh token, or it ran out with none) or ``rejected`` (the upstream refused it).
+    * ``no_answer``: ``reason`` is ``timeout``, ``unreachable``, ``refused`` (an error status other than 401,
+      in ``upstream_status``), ``refresh_failed`` (a renewal failed and the login is kept for the next try),
+      ``blocked`` (the gateway won't forward this token), ``token_storage``, ``disabled`` or ``error``.
+    * ``unsupported``: the gateway has no per-person sign-in.
+
+    ``login_updated_at`` is when the stored login was last written, when one is stored.
+
+    Args:
+        gateway_id: ID of the gateway
+        request: Request with token-scoping context.
+        current_user: Authenticated user (enforces authentication)
+        db: Database session
+
+    Returns:
+        ``{"gateway_id": ..., "status": ..., ...}``
+
+    Raises:
+        HTTPException: If not authenticated, not authorized, or the gateway is not found
+    """
+    gateway = db.execute(select(Gateway).where(Gateway.id == gateway_id)).scalar_one_or_none()
+    if not gateway:
+        raise HTTPException(status_code=404, detail="Gateway not found")
+    await _enforce_gateway_access(gateway_id, gateway, current_user, db, request=request)
+
+    email = get_user_email(current_user)
+    if email == "unknown" or not email.strip():
+        raise HTTPException(status_code=401, detail="Authentication required")
+    oauth_config = gateway.oauth_config if isinstance(gateway.oauth_config, dict) else {}
+    if gateway.auth_type != "oauth" or oauth_config.get("grant_type") != "authorization_code":
+        return {"gateway_id": gateway_id, "status": "unsupported"}
+    if not gateway.enabled:
+        return {"gateway_id": gateway_id, "status": "no_answer", "reason": "disabled"}
+    return {"gateway_id": gateway_id, **await _list_own_tools(db, gateway, current_user, email)}
