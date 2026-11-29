@@ -37,7 +37,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp_types import CLIENT_CAPABILITIES_META_KEY
 
 # First-Party
-from mcpgateway.common.validators import MCP_ENVELOPE_META_KEYS
+from mcpgateway.common.validators import declares_tasks, MCP_ENVELOPE_META_KEYS, TASKS_EXTENSION
 from mcpgateway.config import settings
 from mcpgateway.observability import create_span, upstream_request_context
 from mcpgateway.utils.streamable_http_compat import ErrorResponseHook, UpstreamSessionInfo
@@ -50,7 +50,9 @@ __all__ = ["keep_caller_capabilities", "mcp_proxy_client"]
 # Capabilities the gateway carries upstream on the caller's behalf: the three kinds of
 # question a 2026 upstream can ask through an ``input_required`` result, which the gateway
 # relays to the end client untouched. Extensions stay out: they can change result shapes
-# that this client still has to parse itself.
+# that this client still has to parse itself. The one exception is MCP Tasks with
+# ``mcp_tasks_enabled``: a tools/call sender leaves the caller's declaration in ``_meta``
+# only for a call it can take a task answer for (``tool_service._call_upstream_tool``).
 _RELAYED_CAPABILITY_KEYS = ("elicitation", "sampling", "roots")
 
 
@@ -67,7 +69,10 @@ def _relayed_capabilities(params: Any) -> Optional[dict[str, Any]]:
     declared = meta.get(CLIENT_CAPABILITIES_META_KEY) if isinstance(meta, dict) else None
     if not isinstance(declared, dict):
         return None
-    return {key: value for key, value in declared.items() if key in _RELAYED_CAPABILITY_KEYS}
+    relayed = {key: value for key, value in declared.items() if key in _RELAYED_CAPABILITY_KEYS}
+    if settings.mcp_tasks_enabled and declares_tasks(meta):
+        relayed["extensions"] = {TASKS_EXTENSION: {}}
+    return relayed
 
 
 def _drop_caller_envelope(params: Any) -> None:
