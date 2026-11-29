@@ -13,7 +13,7 @@ from typing import Annotated
 
 # Third-Party
 from mcp import Client
-from mcp.server.mcpserver import Elicit, MCPServer, Resolve
+from mcp.server.mcpserver import Context, Elicit, MCPServer, Resolve
 from mcp.shared.exceptions import MCPError
 from mcp_types import CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, ElicitResult, InputRequiredResult, PROTOCOL_VERSION_META_KEY
 from pydantic import BaseModel
@@ -38,6 +38,13 @@ def which_seat() -> Elicit[Seat]:
 def book(flight: str, seat: Annotated[Seat, Resolve(which_seat)]) -> str:
     """Book a flight; the seat is asked from the person."""
     return f"booked:{flight}:{seat.seat}"
+
+
+@server.tool()
+def seen(ctx: Context) -> str:
+    """Report the elicitation capability the server was told the client has."""
+    declared = ctx.client_capabilities.elicitation if ctx.client_capabilities else None
+    return "none" if declared is None else ",".join(sorted(declared.model_dump(exclude_none=True)))
 
 
 def client_meta(capabilities):
@@ -96,6 +103,18 @@ async def test_a_handshake_era_upstream_is_told_nothing_new():
     async with Client(server, mode="legacy") as upstream:
         with pytest.raises(MCPError, match="did not declare the form elicitation capability"):
             await book_through(upstream.session, CAN_BE_ASKED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "declared, told",
+    [({"form": {}, "url": {}}, "form,url"), ({"url": {}}, "url"), ({"form": {}}, "form"), (None, "none"), ({"form": "yes"}, "none"), ("yes", "none")],
+)
+async def test_the_upstream_is_told_what_the_client_declared_and_nothing_malformed(declared, told):
+    meta = client_meta({} if declared is None else {"elicitation": declared, "roots": {"listChanged": True}})
+    async with Client(server, mode="2026-07-28") as upstream:
+        result = await _call_upstream_tool(upstream.session, "seen", {}, input_schema={}, meta=meta, progress_callback=None, input_responses=None, request_state=None)
+        assert result.content[0].text == told
 
 
 def test_only_elicitation_is_relayed():

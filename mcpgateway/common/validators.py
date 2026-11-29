@@ -63,8 +63,8 @@ from urllib.parse import unquote, urlparse
 import uuid
 
 # Third-Party
-from mcp_types import CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, PROTOCOL_VERSION_META_KEY
-from pydantic import AfterValidator
+from mcp_types import CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, ElicitationCapability, PROTOCOL_VERSION_META_KEY
+from pydantic import AfterValidator, ValidationError
 
 # First-Party
 from mcpgateway.config import settings
@@ -2627,9 +2627,9 @@ def without_client_envelope(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str
     return {k: v for k, v in meta.items() if k not in MCP_ENVELOPE_META_KEYS} or None
 
 
-# Client capabilities the gateway carries end to end, so an upstream may rely on them. Elicitation: an upstream's
-# InputRequiredResult is relayed to the client, and the client's answer back.
-RELAYED_CLIENT_CAPABILITIES = ("elicitation",)
+# Client capabilities the gateway carries end to end, so an upstream may rely on them, each with the type its
+# declaration must fit. Elicitation: an upstream's InputRequiredResult is relayed to the client, and the client's answer back.
+RELAYED_CLIENT_CAPABILITIES = {"elicitation": ElicitationCapability}
 
 
 def relayed_client_capabilities(meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -2645,10 +2645,13 @@ def relayed_client_capabilities(meta: Optional[Dict[str, Any]]) -> Dict[str, Any
 
     Returns:
         The relayed capabilities by name; empty when the client declared none.
+        A declaration that does not fit its capability type is not relayed.
 
     Examples:
         >>> relayed_client_capabilities({CLIENT_CAPABILITIES_META_KEY: {"elicitation": {"form": {}}, "roots": {}}})
         {'elicitation': {'form': {}}}
+        >>> relayed_client_capabilities({CLIENT_CAPABILITIES_META_KEY: {"elicitation": {"form": "yes"}}})
+        {}
         >>> relayed_client_capabilities({CLIENT_CAPABILITIES_META_KEY: {}})
         {}
         >>> relayed_client_capabilities(None)
@@ -2657,7 +2660,14 @@ def relayed_client_capabilities(meta: Optional[Dict[str, Any]]) -> Dict[str, Any
     declared = (meta or {}).get(CLIENT_CAPABILITIES_META_KEY)
     if not isinstance(declared, dict):
         return {}
-    return {name: declared[name] for name in RELAYED_CLIENT_CAPABILITIES if isinstance(declared.get(name), dict)}
+    relayed = {}
+    for name, capability in RELAYED_CLIENT_CAPABILITIES.items():
+        if isinstance(declared.get(name), dict):
+            try:
+                relayed[name] = capability.model_validate(declared[name]).model_dump(by_alias=True, mode="json", exclude_none=True)
+            except ValidationError:
+                continue
+    return relayed
 
 
 def validate_meta_data(meta_data: Optional[Dict[str, Any]]) -> None:
