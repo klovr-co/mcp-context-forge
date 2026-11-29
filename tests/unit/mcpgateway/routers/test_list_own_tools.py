@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""GET /oauth/tools/{gateway_id}: the tools the caller's own login reaches, listed live and saved nowhere.
+"""GET /oauth/own-tools/{gateway_id}: the tools the caller's own login reaches, listed live and saved nowhere.
 
 Real oauth_tokens and tools rows on a real session. The upstream is a fake at the network seam
 (``connect_to_streamablehttp_server``) that answers by the bearer token it is sent, so two people
@@ -157,9 +157,20 @@ def _status_error(status, headers=None):
     return httpx2.HTTPStatusError(f"{status}", request=request, response=response)
 
 
-def test_route_is_get_oauth_tools_gateway_id():
+def test_route_is_get_oauth_own_tools_gateway_id():
     routes = [(r.path, sorted(r.methods)) for r in oauth_router.routes if getattr(r, "endpoint", None) is list_own_tools]
-    assert routes == [("/oauth/tools/{gateway_id}", ["GET"])]
+    assert routes == [("/oauth/own-tools/{gateway_id}", ["GET"])]
+
+
+def test_token_scoping_reads_no_resource_id_in_the_path():
+    """A team-scoped token reaches the route: token scoping looks up no tool, server or gateway named in its path.
+    Under /oauth/tools/<gateway id> it took the gateway id for a tool id and refused every such token."""
+    # First-Party
+    from mcpgateway.middleware.token_scoping import _RESOURCE_PATTERNS
+
+    gateway_id = "400b7d4baec4426fb066af8723276e97"
+    assert [kind for pattern, kind in _RESOURCE_PATTERNS if pattern.search(f"/oauth/own-tools/{gateway_id}")] == []
+    assert [kind for pattern, kind in _RESOURCE_PATTERNS if pattern.search(f"/oauth/tools/{gateway_id}")] == ["tool"]
 
 
 @pytest.mark.asyncio
