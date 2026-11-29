@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from mcpgateway.common.validators import SecurityValidator
 from mcpgateway.config import Settings
+from mcpgateway.config import settings as gateway_settings
 from mcpgateway.db import Gateway, OAuthToken
 from mcpgateway.services.encryption_service import get_encryption_service
 from mcpgateway.services.oauth_manager import OAuthError, OAuthInvalidGrantError, OAuthManager, parse_expires_in
@@ -688,6 +689,18 @@ class DatabaseTokenBackend(AbstractTokenBackend):
             if self.encryption:
                 encrypted_access = await self.encryption.encrypt_secret_async(new_access_token)
                 encrypted_refresh = await self.encryption.encrypt_secret_async(new_refresh_token)
+
+            if gateway_settings.mcp_tasks_enabled:
+                # A refresh never puts an older sign-in's token back over a newer one: when a fresh authorization
+                # (or another refresh) rewrote the row while this one waited on the provider, the row keeps what it
+                # holds, so a stored token and the sign-in generation written with it stay together. Every write sets
+                # updated_at; the tokens alone can't tell, since a vendor may hand out the same refresh token again.
+                started_from = (token_record.access_token, token_record.refresh_token, token_record.updated_at)
+                self.db.refresh(token_record, with_for_update=True)
+                if (token_record.access_token, token_record.refresh_token, token_record.updated_at) != started_from:
+                    current = token_record.access_token
+                    self.db.commit()
+                    return await self.encryption.decrypt_secret_async(current) if self.encryption else current
 
             # Update the token record
             token_record.access_token = encrypted_access

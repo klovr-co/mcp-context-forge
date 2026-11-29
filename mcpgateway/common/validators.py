@@ -2597,6 +2597,56 @@ def without_progress_token(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str,
     return {k: v for k, v in meta.items() if k not in ("progress_token", "progressToken")} or None
 
 
+# The MCP Tasks extension (protocol 2026-07-28): a tools/call may be answered with a task the client polls.
+TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+
+
+def declares_tasks(meta: Optional[Dict[str, Any]]) -> bool:
+    """Return whether a request's ``_meta`` declares the MCP Tasks extension.
+
+    The extension has no settings, so any object declares it.
+
+    Args:
+        meta: The request ``_meta`` dictionary, or ``None``.
+
+    Returns:
+        True when ``clientCapabilities.extensions`` names the extension with an object.
+
+    Examples:
+        >>> declares_tasks({CLIENT_CAPABILITIES_META_KEY: {"extensions": {TASKS_EXTENSION: {}}}})
+        True
+        >>> declares_tasks({CLIENT_CAPABILITIES_META_KEY: {"extensions": {TASKS_EXTENSION: True}}})
+        False
+        >>> declares_tasks(None)
+        False
+    """
+    declared = (meta or {}).get(CLIENT_CAPABILITIES_META_KEY)
+    extensions = declared.get("extensions") if isinstance(declared, dict) else None
+    return isinstance(extensions, dict) and isinstance(extensions.get(TASKS_EXTENSION), dict)
+
+
+def without_tasks(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return ``meta`` without the client's declaration of the MCP Tasks extension, so it is not relayed upstream.
+
+    Args:
+        meta: The request ``_meta`` dictionary, or ``None``.
+
+    Returns:
+        A copy without the declaration, or ``meta`` itself when it declares none.
+
+    Examples:
+        >>> without_tasks({CLIENT_CAPABILITIES_META_KEY: {"extensions": {TASKS_EXTENSION: {}, "x": {}}, "roots": {}}, "traceparent": "t"})
+        {'io.modelcontextprotocol/clientCapabilities': {'extensions': {'x': {}}, 'roots': {}}, 'traceparent': 't'}
+        >>> without_tasks(None) is None
+        True
+    """
+    if not declares_tasks(meta):
+        return meta
+    declared = meta[CLIENT_CAPABILITIES_META_KEY]
+    extensions = {name: value for name, value in declared["extensions"].items() if name != TASKS_EXTENSION}
+    return {**meta, CLIENT_CAPABILITIES_META_KEY: {**declared, "extensions": extensions}}
+
+
 def validate_meta_data(meta_data: Optional[Dict[str, Any]]) -> None:
     """Enforce size, key-count, and depth limits on user-supplied meta_data (CWE-400).
 

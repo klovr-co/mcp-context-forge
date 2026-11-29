@@ -56,7 +56,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.shared.inbound import x_mcp_header_map
 import mcp_types as types
 import orjson
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 import referencing.exceptions
 from sqlalchemy import and_, delete, desc, or_, select
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -68,7 +68,7 @@ from mcpgateway.common.models import Gateway as PydanticGateway
 from mcpgateway.common.models import TextContent
 from mcpgateway.common.models import Tool as PydanticTool
 from mcpgateway.common.models import ToolAnnotations, ToolResult
-from mcpgateway.common.validators import pin_url_to_resolved_ip, SecurityValidator
+from mcpgateway.common.validators import declares_tasks, pin_url_to_resolved_ip, SecurityValidator, without_tasks
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.db import fresh_db_session
@@ -103,6 +103,7 @@ from mcpgateway.services.event_service import EventService
 from mcpgateway.services.http_client_service import get_isolated_http_client
 from mcpgateway.services.logging_service import LoggingService
 from mcpgateway.services.mcp_apps import is_app_visible_tool, is_model_visible_tool, mcp_apps_enabled, optional_extension_metadata, validate_extension_metadata
+from mcpgateway.services.mcp_tasks import bound_login, gateway_credentials, TaskBinding, TaskOperation, TaskParams, UpstreamTask, UpstreamTaskRequest
 from mcpgateway.services.metrics_buffer_service import get_metrics_buffer_service
 from mcpgateway.services.metrics_cleanup_service import delete_metrics_in_batches, pause_rollup_during_purge
 from mcpgateway.services.metrics_query_service import get_top_performers_combined
@@ -1312,6 +1313,58 @@ class ToolInputRequired(Exception):
         self.result = result
 
 
+class ToolTaskCreated(ToolInputRequired):
+    """Control-flow signal: upstream answered the tools/call with a task (MCP Tasks extension).
+
+    Like ``ToolInputRequired`` it carries a result only a modern client can use up to
+    the transport, so it leaves the invocation the same way: never retried, never a failure.
+    """
+
+    def __init__(self, task: UpstreamTask, declared_arguments: frozenset, binding: TaskBinding):
+        """Wrap the upstream's task.
+
+        Args:
+            task: The upstream's task answer.
+            declared_arguments: The names in the tool's own input schema; the transport keeps the call's other arguments.
+            binding: The tool, gateway and upstream login the call ran on.
+        """
+        super().__init__(task)
+        self.declared_arguments = declared_arguments
+        self.binding = binding
+
+
+class ToolTaskRefused(ToolInputRequired):
+    """Control-flow signal: a tasks/* request's access path no longer leads where its task was made.
+
+    The tool's name now resolves to another tool or gateway, or the plugins would put
+    another login on the request. The upstream is never called; the transport answers
+    "Task not found".
+    """
+
+    def __init__(self, tool_name: str):
+        """Name the tool whose task this was.
+
+        Args:
+            tool_name: The tool the task was made by, as the caller named it.
+        """
+        super().__init__(None)
+        self.tool_name = tool_name
+
+
+class ToolTaskReply(ToolInputRequired):
+    """Control-flow signal: the upstream's answer to a forwarded tasks/* request, a result or a JSON-RPC error, carried raw to the transport."""
+
+    def __init__(self, result: Optional[Dict[str, Any]] = None, error: Optional[types.ErrorData] = None):
+        """Wrap the upstream's answer.
+
+        Args:
+            result: The upstream's result, when it answered with one.
+            error: The upstream's error, when it answered with one.
+        """
+        super().__init__(result)
+        self.error = error
+
+
 @dataclass
 class ResolvedTool:
     """Result of resolving and authorizing a tool name for invocation.
@@ -1347,6 +1400,11 @@ class ResolvedTool:
     schema_validation_error: Optional[str] = None
 
 
+# A tools/call that relays the Tasks extension: the upstream may answer with a task instead of a result.
+_CALL_TOOL_OR_TASK = TypeAdapter(Union[UpstreamTask, types.CallToolResult, types.InputRequiredResult])
+_TASK_ANSWER = TypeAdapter(Dict[str, Any])
+
+
 async def _call_upstream_tool(
     session: Any,
     tool_name: str,
@@ -1357,10 +1415,42 @@ async def _call_upstream_tool(
     progress_callback: Optional[Any],
     input_responses: Optional[Any],
     request_state: Optional[str],
+    task_op: Optional[TaskOperation] = None,
+    task_binding: Optional[TaskBinding] = None,
 ) -> Any:
-    """Invoke a tool on an upstream SDK session with x-mcp-header mirroring in place"""
+    """Invoke a tool on an upstream SDK session with x-mcp-header mirroring in place.
+
+    The session's stamp hook (``keep_caller_capabilities``) relays the caller's MCP Tasks
+    declaration from the request's ``_meta`` when ``mcp_tasks_enabled``. It stays in ``meta``
+    only with a ``task_binding`` that names the login, so every task can be tied to where it
+    was made; a call that relays it accepts a task answer, raised as ``ToolTaskCreated``, and
+    any other call fails on one. With ``task_op`` the session sends that tasks/* request
+    instead, with the caller's declared capabilities, and the upstream's result or error is
+    raised as ``ToolTaskReply``.
+    """
     session._x_mcp_header_maps[tool_name] = x_mcp_header_map(input_schema or {})  # pylint: disable=protected-access
     with upstream_request_context():
+        if task_op is not None:
+            declared = {key: value for key, value in (meta or {}).items() if key == types.CLIENT_CAPABILITIES_META_KEY} or None
+            params = TaskParams(taskId=task_op.upstream_task_id, inputResponses=input_responses if task_op.method == "tasks/update" else None, _meta=declared)
+            try:
+                answer = await session.send_request(UpstreamTaskRequest(method=task_op.method, params=params), _TASK_ANSWER)
+            except MCPError as exc:
+                raise ToolTaskReply(error=exc.error) from None
+            raise ToolTaskReply(answer)
+        if settings.mcp_tasks_enabled and declares_tasks(meta):
+            if task_binding is None or task_binding.upstream_login is None:
+                meta = without_tasks(meta)
+            else:
+                request = types.CallToolRequest(
+                    params=types.CallToolRequestParams(name=tool_name, arguments=arguments, input_responses=input_responses, request_state=request_state, _meta=meta)
+                )
+                result = await session.send_request(request, _CALL_TOOL_OR_TASK, progress_callback=progress_callback)
+                if isinstance(result, UpstreamTask):
+                    raise ToolTaskCreated(result, frozenset((input_schema or {}).get("properties") or {}), task_binding)
+                if isinstance(result, types.CallToolResult) and not result.is_error:
+                    await session.validate_tool_result(tool_name, result)
+                return result
         return await session.call_tool(
             tool_name,
             arguments,
@@ -4660,6 +4750,8 @@ class ToolService(BaseService):
                     ) as request_span:
                         session_info.annotate(request_span)
                         request_meta_data = _upstream_call_meta(meta_data, traced_headers)
+                        if settings.mcp_tasks_enabled:
+                            request_meta_data = without_tasks(request_meta_data)  # a direct-proxy call is never bound, so never a task
                         with upstream_request_context():
                             if request_meta_data:
                                 logger.debug("Forwarding _meta to remote gateway: %s", request_meta_data)
@@ -5673,6 +5765,7 @@ class ToolService(BaseService):
         allow_input_required: bool = False,
         input_responses: Optional[Any] = None,
         request_state: Optional[str] = None,
+        task_op: Optional[TaskOperation] = None,
     ) -> ToolResult:
         """
         Invoke a registered tool and record execution metrics, except for a call cancelled before a failure is known.
@@ -5708,6 +5801,11 @@ class ToolService(BaseService):
                 is surfaced via ToolInputRequired instead of failing the call.
             input_responses: Client answers to a prior InputRequiredResult, forwarded upstream.
             request_state: Opaque state echoed from a prior InputRequiredResult, forwarded upstream.
+            task_op: A tasks/* request for a task this tool made (MCP Tasks extension). The tool's
+                access path runs as for a call, with ``arguments`` for the plugins only. When it leads
+                to the task's tool, gateway and upstream login, the upstream gets the tasks/* request,
+                never a tools/call, and its answer is raised as ``ToolTaskReply``; otherwise
+                ``ToolTaskRefused``. Only an MCP tool can serve one, and it is never retried.
 
         Returns:
             Tool invocation result.
@@ -5745,7 +5843,13 @@ class ToolService(BaseService):
         # so tool lookup, RBAC, visibility rules, and input-schema validation cannot
         # drift between the two paths.
         # ═══════════════════════════════════════════════════════════════════════════
-        resolved = await self._resolve_tool_for_invocation(db, name, request_headers, user_email, token_teams, server_id, require_app_visible, require_model_visible, arguments=arguments)
+        resolved = await self._resolve_tool_for_invocation(
+            db, name, request_headers, user_email, token_teams, server_id, require_app_visible, require_model_visible, arguments=arguments if task_op is None else None
+        )
+        if task_op is not None:
+            if resolved.tool_payload.get("integration_type") != "MCP":
+                raise ToolNotFoundError(f"Tool not found: {name}")
+            retry_attempt = settings.max_tool_retries  # a task operation is never repeated, least of all as a tools/call
         if resolved.schema_validation_error:
             raise ToolInvocationError(f"Invalid arguments for tool '{name}': {resolved.schema_validation_error}")
         is_direct_proxy = resolved.is_direct_proxy
@@ -6616,6 +6720,7 @@ class ToolService(BaseService):
                         # without requiring a manual re-save.
                         headers = {k: SecurityValidator.sanitize_credential_value(v) for k, v in headers.items()}
 
+                    credential_headers, caller_credentials = dict(headers), False  # the gateway's own, before any the caller sends
                     # Use cached passthrough headers (no DB query needed)
                     if request_headers:
                         # B3: when the gateway uses token-exchange, the exchanged Authorization header
@@ -6631,6 +6736,7 @@ class ToolService(BaseService):
                             gateway_passthrough_headers=effective_gateway_passthrough,
                             is_token_exchange=(gateway_grant_type == "token-exchange"),
                         )
+                        caller_credentials = headers != credential_headers
                         # Read MCP-Session-Id from downstream client (MCP protocol header)
                         # and normalize to x-mcp-session-id for our internal session affinity logic
                         # The pool will strip this before sending to upstream
@@ -6848,6 +6954,8 @@ class ToolService(BaseService):
                                                     progress_callback=progress_callback,
                                                     input_responses=input_responses,
                                                     request_state=request_state,
+                                                    task_op=task_op,
+                                                    task_binding=task_binding,
                                                 )
                                             if isinstance(result, types.InputRequiredResult):
                                                 if allow_input_required:
@@ -7129,6 +7237,7 @@ class ToolService(BaseService):
                     # tool_gateway = db.execute(select(DbGateway).where(DbGateway.id == tool_gateway_id)...)
 
                     plugin_manager = await self._get_plugin_manager(plugin_context_id)
+                    gateway_headers, plugin_metadata = dict(headers), None
                     if plugin_manager and plugin_manager.has_hooks_for(ToolHookType.TOOL_PRE_INVOKE) and not skip_pre_invoke:
                         # Use pre-created Pydantic models from Phase 2 (no ORM access)
                         if tool_metadata:
@@ -7159,6 +7268,34 @@ class ToolService(BaseService):
                             arguments = payload.args
                             if payload.headers is not None:
                                 headers = payload.headers.model_dump()
+                        plugin_metadata = pre_result.metadata or {}
+
+                    # Where this call goes; a task operation goes nowhere else than its task was made.
+                    # Only a call that declares Tasks can make a task or poll one (the transport refuses an undeclared tasks/* request).
+                    task_binding = None
+                    if not is_direct_proxy and settings.mcp_tasks_enabled and declares_tasks(meta_data):
+                        encryption_secret = settings.auth_encryption_secret
+                        credentials = gateway_credentials(
+                            encryption_secret.get_secret_value() if hasattr(encryption_secret, "get_secret_value") else str(encryption_secret),
+                            gateway_auth_type,
+                            gateway_grant_type,
+                            gateway_oauth_config,
+                            credential_headers,
+                            str(gateway_id_str),
+                            app_user_email,
+                            stored_token_used=not oauth_authcode_no_db_token,
+                            token_backend=settings.oauth_token_backend,
+                            transport={"client_cert": gateway_client_cert, "client_key": gateway_client_key, "ca_certificate": gateway_ca_cert},
+                        )
+                        # First-Party
+                        from mcpgateway.services.encryption_service import get_encryption_service  # pylint: disable=import-outside-toplevel
+
+                        with fresh_db_session() as login_db:
+                            decrypt = get_encryption_service(settings.auth_encryption_secret).decrypt_secret_async
+                            login = await bound_login(login_db, credentials, caller_credentials, gateway_headers, headers, plugin_metadata, decrypt)
+                        task_binding = TaskBinding(str(gateway_id_str), str(tool_id), login)
+                    if task_op is not None and task_binding != task_op.binding:
+                        raise ToolTaskRefused(name)
 
                     # Defense in depth: strip X-Vault-Tokens (case-insensitive) from outbound
                     # headers. The Vault plugin removes this header when it processes the token,
