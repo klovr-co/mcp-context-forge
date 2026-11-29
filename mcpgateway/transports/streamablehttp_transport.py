@@ -1353,9 +1353,11 @@ def _check_any_team_for_tool_call(user_context: dict[str, Any] | None, server_id
     Returns:
         ``True`` when the ``tools.execute`` check should search across the caller's token teams.
     """
-    if _check_any_team_for_server_scoped_rbac(user_context, server_id):
+    # The bare route can reach here as the ContextVar placeholder, not None; it is no server.
+    effective_server_id = None if server_id == "default_server_id" else server_id
+    if _check_any_team_for_server_scoped_rbac(user_context, effective_server_id):
         return True
-    if not user_context or server_id or user_context.get("scoped_server_id"):
+    if not user_context or effective_server_id or user_context.get("scoped_server_id"):
         return False
     return bool(user_context.get("teams"))
 
@@ -2928,6 +2930,10 @@ async def _normalize_jwt_payload(payload: dict[str, Any]) -> dict[str, Any]:
     scoped_perms = scopes.get("permissions") or [] if isinstance(scopes, dict) else []
     if scoped_perms:
         user_ctx["scoped_permissions"] = scoped_perms
+    # Keep a one-server binding, as streamable_http_auth does, so the stateful fallback does not lose it
+    scoped_server_id = scopes.get("server_id") if isinstance(scopes, dict) else None
+    if isinstance(scoped_server_id, str) and scoped_server_id:
+        user_ctx["scoped_server_id"] = scoped_server_id
     return user_ctx
 
 

@@ -13967,6 +13967,9 @@ def test_check_any_team_for_server_scoped_rbac(user_context, server_id, expected
         ({"token_use": "api", "teams": []}, None, False),
         ({"token_use": "api", "teams": ["team-1"], "scoped_server_id": "srv-1"}, None, False),
         ({"token_use": "api", "teams": ["team-1"], "scoped_server_id": "srv-1"}, "srv-1", True),
+        ({"token_use": "api", "teams": ["team-1"]}, "default_server_id", True),
+        ({"token_use": "api", "teams": ["team-1"], "scoped_server_id": "srv-1"}, "default_server_id", False),
+        ({"token_use": "api", "teams": []}, "default_server_id", False),
     ],
 )
 def test_check_any_team_for_tool_call(user_context, server_id, expected):
@@ -21354,3 +21357,12 @@ class TestRequestMetaLimitsAndUpstreamResourceErrors:
         finally:
             tr._v2_request_ctx.reset(token)
         assert exc_info.value.error.code == types.INVALID_PARAMS
+
+
+@pytest.mark.asyncio
+async def test_normalize_jwt_payload_keeps_server_binding():
+    """The stateful fallback keeps a token's one-server binding, so bare /mcp does not widen it."""
+    ctx = await tr._normalize_jwt_payload({"sub": "a@b.c", "token_use": "api", "teams": [], "scopes": {"server_id": "srv-1", "permissions": ["tools.execute"]}})
+    assert ctx["scoped_server_id"] == "srv-1"
+    ctx = await tr._normalize_jwt_payload({"sub": "a@b.c", "token_use": "api", "teams": [], "scopes": {}})
+    assert "scoped_server_id" not in ctx
