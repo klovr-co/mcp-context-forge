@@ -618,6 +618,14 @@ class Settings(BaseSettings):
             "dual-era clients to legacy initialize negotiation."
         ),
     )
+    mcp_skills_enabled: bool = Field(
+        default=False,
+        description=(
+            "Pass upstream servers' skills through (MCP extension io.modelcontextprotocol/skills): advertise it on "
+            "modern protocol versions, answer skills/list and skills/get, and read skill files with resources/read, "
+            "each upstream's skill URIs prefixed with its gateway slug and id."
+        ),
+    )
 
     #  Encryption key phrase for auth storage
     auth_encryption_secret: SecretStr = Field(

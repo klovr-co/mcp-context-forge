@@ -102,6 +102,7 @@ from mcpgateway.services.oauth_manager import OAuthEnforcementUnavailableError, 
 from mcpgateway.services.permission_service import PermissionService
 from mcpgateway.services.prompt_service import PromptNotFoundError, PromptService, PromptUpstreamError, PromptValidationError
 from mcpgateway.services.resource_service import ResourceNotFoundError, ResourceService, ResourceUpstreamError, set_upstream_cache_directive, upstream_read_cache_var
+from mcpgateway.services.skills_service import get_skill, list_skills, read_skill_file, skill_connectors, SKILLS_EXTENSION, split_uri
 from mcpgateway.services.tool_service import ToolInputRequired, ToolInvocationError, ToolNotFoundError, ToolService
 from mcpgateway.transports.context import UserContext
 from mcpgateway.transports.redis_event_store import RedisEventStore
@@ -480,6 +481,8 @@ class ContextForgeMCPServer(Server[Any]):
             capabilities.logging = None
         user_context = user_context_var.get()
         extra_extensions = build_mcp_apps_capabilities(authorized=bool(user_context))
+        if settings.mcp_skills_enabled and protocol_version in MODERN_PROTOCOL_VERSIONS:
+            extra_extensions = {**(extra_extensions or {}), SKILLS_EXTENSION: {}}
         if extra_extensions:
             current_extensions = getattr(capabilities, "extensions", None)
             merged_extensions = dict(current_extensions) if isinstance(current_extensions, dict) else {}
@@ -3354,6 +3357,12 @@ async def read_resource(resource_uri: str) -> Union[str, bytes, List[Any]]:
 
     _reject_invalid_meta(meta_data)
 
+    if settings.mcp_skills_enabled and split_uri(str(resource_uri)):
+        skill_file = await read_skill_file(await _skill_connectors(server_id, user_email, token_teams), str(resource_uri), user_email=user_email, token_teams=token_teams)
+        if skill_file is not None:
+            set_upstream_cache_directive(skill_file)
+            return list(skill_file.contents)
+
     # Cross-hook plugin state sharing on /mcp (issue #3879).
     plugin_global_context, plugin_context_table = _get_plugin_contexts_or_none()
 
@@ -4041,6 +4050,76 @@ mcp_app.add_request_handler("resources/read", types.ReadResourceRequestParams, _
 mcp_app.add_request_handler("resources/templates/list", types.PaginatedRequestParams, _adapt_list_resource_templates)
 mcp_app.add_request_handler("completion/complete", types.CompleteRequestParams, _adapt_complete)
 mcp_app.add_request_handler("logging/setLevel", types.SetLevelRequestParams, set_logging_level)
+
+
+# ----------------------------- Skills over MCP (io.modelcontextprotocol/skills) ----------------------------
+
+
+class _SkillParams(types.RequestParams):
+    """``skills/get`` params."""
+
+    uri: str
+
+
+async def _skill_connectors(server_id: Optional[str], user_email: Optional[str], token_teams: Optional[List[str]]) -> Dict[str, DbGateway]:
+    """The upstreams whose skills the caller may use, by URI prefix.
+
+    Args:
+        server_id: Virtual server the request is scoped to, or None.
+        user_email: The caller's email.
+        token_teams: The caller's token teams.
+
+    Returns:
+        Gateway rows by prefix.
+    """
+    async with get_db() as db:
+        return await skill_connectors(db, server_id=server_id, user_email=user_email, token_teams=token_teams)
+
+
+async def _skills_caller() -> Tuple[Dict[str, DbGateway], Optional[str], Optional[List[str]]]:
+    """Authorize a skills request as a resource read and find the caller's connectors.
+
+    Returns:
+        The caller's connectors by prefix, email and token teams.
+
+    Raises:
+        PermissionError: If the token excludes ``resources.read``.
+    """
+    # First-Party
+    from mcpgateway.auth_context import get_scoped_visibility_from_user_context  # pylint: disable=import-outside-toplevel
+
+    server_id, _, user_context = await _get_request_context_or_default()
+    if _should_enforce_streamable_rbac(user_context) and not _check_scoped_permission(user_context, "resources.read"):
+        raise PermissionError(_ACCESS_DENIED_MSG)
+    if not settings.mcp_require_auth:
+        await _check_server_oauth_enforcement(server_id, user_context)
+    user_email, token_teams = get_scoped_visibility_from_user_context(user_context)
+    return await _skill_connectors(server_id, user_email, token_teams), user_email, token_teams
+
+
+async def _adapt_list_skills(ctx: Any, _params: Any = None) -> Dict[str, Any]:
+    """Serve ``skills/list``: the skills of every upstream the caller may use, in one page."""
+    token = _v2_request_ctx.set(ctx)
+    try:
+        connectors, user_email, token_teams = await _skills_caller()
+        return await list_skills(connectors, user_email=user_email, token_teams=token_teams)
+    finally:
+        _v2_request_ctx.reset(token)
+
+
+async def _adapt_get_skill(ctx: Any, params: _SkillParams) -> Dict[str, Any]:
+    """Serve ``skills/get`` from the upstream the URI's prefix names."""
+    token = _v2_request_ctx.set(ctx)
+    try:
+        connectors, user_email, token_teams = await _skills_caller()
+        return await get_skill(connectors, params.uri, user_email=user_email, token_teams=token_teams)
+    finally:
+        _v2_request_ctx.reset(token)
+
+
+if settings.mcp_skills_enabled:
+    mcp_app.add_request_handler("skills/list", types.PaginatedRequestParams, _adapt_list_skills)
+    mcp_app.add_request_handler("skills/get", _SkillParams, _adapt_get_skill)
 
 
 # ----------------------------- POST response interception (ADR-052) ----------------------------
