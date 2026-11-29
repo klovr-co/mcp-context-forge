@@ -13949,13 +13949,35 @@ async def test_handle_streamable_http_server_scope_checks_any_team_for_team_api_
         ({"token_use": "session", "teams": []}, None, True),
         ({"token_use": "api", "teams": ["team-1"]}, "srv-1", True),
         ({"token_use": "api", "teams": []}, "srv-1", False),
-        ({"token_use": "api", "teams": ["team-1"]}, None, True),
-        ({"token_use": "api", "teams": []}, None, False),
+        ({"token_use": "api", "teams": ["team-1"]}, None, False),
     ],
 )
 def test_check_any_team_for_server_scoped_rbac(user_context, server_id, expected):
     """Server-scoped RBAC should reuse any-team lookup for session and team API tokens."""
     assert tr._check_any_team_for_server_scoped_rbac(user_context, server_id) is expected
+
+
+@pytest.mark.parametrize(
+    ("user_context", "server_id", "expected"),
+    [
+        (None, None, False),
+        ({"token_use": "session", "teams": []}, None, True),
+        ({"token_use": "api", "teams": ["team-1"]}, "srv-1", True),
+        ({"token_use": "api", "teams": ["team-1"]}, None, True),
+        ({"token_use": "api", "teams": []}, None, False),
+        ({"token_use": "api", "teams": ["team-1"], "scoped_server_id": "srv-1"}, None, False),
+        ({"token_use": "api", "teams": ["team-1"], "scoped_server_id": "srv-1"}, "srv-1", True),
+    ],
+)
+def test_check_any_team_for_tool_call(user_context, server_id, expected):
+    """A team API token is checked across its teams on bare /mcp for tools/call, unless it is bound to one server."""
+    assert tr._check_any_team_for_tool_call(user_context, server_id) is expected
+
+
+def test_only_tool_call_widens_bare_route_team_check():
+    """Logging, completion and servers.use keep the upstream check: a team API token on bare /mcp is not widened there."""
+    assert tr._check_any_team_for_server_scoped_rbac({"token_use": "api", "teams": ["team-1"]}, None) is False
+
 
 
 # ---------------------------------------------------------------------------

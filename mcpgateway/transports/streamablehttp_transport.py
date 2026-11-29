@@ -1318,12 +1318,11 @@ def _check_scoped_permission(user_context: dict[str, Any], permission: str) -> b
 def _check_any_team_for_server_scoped_rbac(user_context: dict[str, Any] | None, server_id: str | None) -> bool:
     """Return whether Streamable HTTP RBAC should check across team-scoped roles.
 
-    MCP routes (``/mcp`` and ``/servers/<id>/mcp``) should authorize team-bound
-    callers against their token teams. Session tokens already do this via
-    ``check_any_team=True`` because they have no single explicit team_id.
-    Team-scoped API tokens need the same treatment on every route, including the
-    bare ``/mcp`` (no server id); otherwise they are evaluated only in global scope
-    and incorrectly denied.
+    Server-scoped MCP routes (``/servers/<id>/mcp``) should authorize team-bound
+    callers against the specific virtual server context. Session tokens already do
+    this via ``check_any_team=True`` because they have no single explicit team_id.
+    Team-scoped API tokens need the same treatment on server-scoped routes; otherwise
+    they are evaluated only in global scope and incorrectly denied.
 
     Args:
         user_context: Current authenticated MCP user context, if any.
@@ -1336,6 +1335,28 @@ def _check_any_team_for_server_scoped_rbac(user_context: dict[str, Any] | None, 
         return False
     if user_context.get("token_use") == "session":
         return True
+    return bool(server_id) and bool(user_context.get("teams"))
+
+
+def _check_any_team_for_tool_call(user_context: dict[str, Any] | None, server_id: str | None) -> bool:
+    """Return whether a ``tools/call`` should check ``tools.execute`` across the caller's token teams.
+
+    Same as ``_check_any_team_for_server_scoped_rbac``, and also for a team-bound API token
+    on the bare ``/mcp`` route (no server id), so one address serves such tokens. A token
+    restricted to one virtual server (``scoped_server_id``) is not widened there, and only
+    ``tools/call`` uses this: logging, completion and ``servers.use`` keep the stricter check.
+
+    Args:
+        user_context: Current authenticated MCP user context, if any.
+        server_id: Effective virtual server identifier for the MCP request.
+
+    Returns:
+        ``True`` when the ``tools.execute`` check should search across the caller's token teams.
+    """
+    if _check_any_team_for_server_scoped_rbac(user_context, server_id):
+        return True
+    if not user_context or server_id or user_context.get("scoped_server_id"):
+        return False
     return bool(user_context.get("teams"))
 
 
@@ -2208,7 +2229,7 @@ async def call_tool(
         has_execute_permission = await _check_streamable_permission(
             user_context=user_context,
             permission="tools.execute",
-            check_any_team=_check_any_team_for_server_scoped_rbac(user_context, server_id),
+            check_any_team=_check_any_team_for_tool_call(user_context, server_id),
         )
         if not has_execute_permission:
             raise PermissionError(_ACCESS_DENIED_MSG)
