@@ -14057,7 +14057,8 @@ async def test_handle_streamable_http_server_scope_checks_any_team_for_team_api_
         ({"token_use": "session", "teams": []}, None, True),
         ({"token_use": "api", "teams": ["team-1"]}, "srv-1", True),
         ({"token_use": "api", "teams": []}, "srv-1", False),
-        ({"token_use": "api", "teams": ["team-1"]}, None, False),
+        ({"token_use": "api", "teams": ["team-1"]}, None, True),
+        ({"token_use": "api", "teams": []}, None, False),
     ],
 )
 def test_check_any_team_for_server_scoped_rbac(user_context, server_id, expected):

@@ -1341,11 +1341,12 @@ def _check_scoped_permission(user_context: dict[str, Any], permission: str) -> b
 def _check_any_team_for_server_scoped_rbac(user_context: dict[str, Any] | None, server_id: str | None) -> bool:
     """Return whether Streamable HTTP RBAC should check across team-scoped roles.
 
-    Server-scoped MCP routes (``/servers/<id>/mcp``) should authorize team-bound
-    callers against the specific virtual server context. Session tokens already do
-    this via ``check_any_team=True`` because they have no single explicit team_id.
-    Team-scoped API tokens need the same treatment on server-scoped routes; otherwise
-    they are evaluated only in global scope and incorrectly denied.
+    MCP routes (``/mcp`` and ``/servers/<id>/mcp``) should authorize team-bound
+    callers against their token teams. Session tokens already do this via
+    ``check_any_team=True`` because they have no single explicit team_id.
+    Team-scoped API tokens need the same treatment on every route, including the
+    bare ``/mcp`` (no server id); otherwise they are evaluated only in global scope
+    and incorrectly denied.
 
     Args:
         user_context: Current authenticated MCP user context, if any.
@@ -1358,7 +1359,7 @@ def _check_any_team_for_server_scoped_rbac(user_context: dict[str, Any] | None, 
         return False
     if user_context.get("token_use") == "session":
         return True
-    return bool(server_id) and bool(user_context.get("teams"))
+    return bool(user_context.get("teams"))
 
 
 def set_shared_session_registry(session_registry: Any) -> None:
