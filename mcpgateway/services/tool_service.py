@@ -18,6 +18,7 @@ import asyncio
 import base64
 import binascii
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -69,7 +70,7 @@ from mcpgateway.common.models import TextContent
 from mcpgateway.common.models import Tool as PydanticTool
 from mcpgateway.common.models import ToolAnnotations
 from mcpgateway.common.models import ToolResult
-from mcpgateway.common.validators import pin_url_to_resolved_ip, SecurityValidator, without_client_envelope
+from mcpgateway.common.validators import pin_url_to_resolved_ip, relayed_client_capabilities, SecurityValidator, without_client_envelope
 from mcpgateway.config import settings
 from mcpgateway.db import A2AAgent as DbA2AAgent
 from mcpgateway.db import fresh_db_session
@@ -1271,6 +1272,40 @@ class ResolvedTool:
     schema_validation_error: Optional[str] = None
 
 
+# The relayed client capabilities of the upstream call in flight (per task, so calls sharing a session don't mix).
+_relayed_capabilities: ContextVar[Dict[str, Any]] = ContextVar("relayed_client_capabilities", default={})
+
+
+class _RelayingStamp:
+    """An upstream session's request stamp that also declares the calling client's relayed capabilities.
+
+    The SDK stamps the session's own capabilities, fixed when it connected, on every
+    modern request. The gateway's session has none of its own to add, but it relays
+    some of the downstream client's, and those differ per call. A handshake-era
+    session stamps no capabilities per request and is left as it is.
+    """
+
+    def __init__(self, stamp: Callable[[Dict[str, Any], Any], None]) -> None:
+        """Wrap the session's stamp.
+
+        Args:
+            stamp: The stamp the SDK session installed after it negotiated a version.
+        """
+        self.stamp = stamp
+
+    def __call__(self, data: Dict[str, Any], opts: Any) -> None:
+        """Stamp the request, then add the relayed capabilities to a modern envelope.
+
+        Args:
+            data: The outgoing JSON-RPC request.
+            opts: The SDK's per-call options.
+        """
+        self.stamp(data, opts)
+        meta = (data.get("params") or {}).get("_meta") or {}
+        if types.CLIENT_CAPABILITIES_META_KEY in meta:
+            meta[types.CLIENT_CAPABILITIES_META_KEY] = {**meta[types.CLIENT_CAPABILITIES_META_KEY], **_relayed_capabilities.get()}
+
+
 async def _call_upstream_tool(
     session: Any,
     tool_name: str,
@@ -1282,17 +1317,27 @@ async def _call_upstream_tool(
     input_responses: Optional[Any],
     request_state: Optional[str],
 ) -> Any:
-    """Invoke a tool on an upstream SDK session with x-mcp-header mirroring in place"""
+    """Invoke a tool on an upstream SDK session with x-mcp-header mirroring in place.
+
+    The call declares the downstream client's relayed capabilities (elicitation) to
+    a modern upstream, so a server that asks only clients able to answer does ask.
+    """
     session._x_mcp_header_maps[tool_name] = x_mcp_header_map(input_schema or {})  # pylint: disable=protected-access
-    return await session.call_tool(
-        tool_name,
-        arguments,
-        meta=without_client_envelope(meta),
-        progress_callback=progress_callback,
-        allow_input_required=True,
-        input_responses=input_responses,
-        request_state=request_state,
-    )
+    if not isinstance(session._stamp, _RelayingStamp):  # pylint: disable=protected-access
+        session._stamp = _RelayingStamp(session._stamp)  # pylint: disable=protected-access
+    in_flight = _relayed_capabilities.set(relayed_client_capabilities(meta))
+    try:
+        return await session.call_tool(
+            tool_name,
+            arguments,
+            meta=without_client_envelope(meta),
+            progress_callback=progress_callback,
+            allow_input_required=True,
+            input_responses=input_responses,
+            request_state=request_state,
+        )
+    finally:
+        _relayed_capabilities.reset(in_flight)
 
 
 class ToolService(BaseService):

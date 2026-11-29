@@ -2627,6 +2627,39 @@ def without_client_envelope(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str
     return {k: v for k, v in meta.items() if k not in MCP_ENVELOPE_META_KEYS} or None
 
 
+# Client capabilities the gateway carries end to end, so an upstream may rely on them. Elicitation: an upstream's
+# InputRequiredResult is relayed to the client, and the client's answer back.
+RELAYED_CLIENT_CAPABILITIES = ("elicitation",)
+
+
+def relayed_client_capabilities(meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return the downstream client's capabilities that the gateway relays to an upstream server.
+
+    The rest of the client's envelope describes its connection to the gateway and
+    is dropped (see ``without_client_envelope``). These are the exception: the
+    gateway passes the feature through, so the upstream is told exactly what the
+    calling client declared.
+
+    Args:
+        meta: The downstream request ``_meta`` dictionary, or ``None``.
+
+    Returns:
+        The relayed capabilities by name; empty when the client declared none.
+
+    Examples:
+        >>> relayed_client_capabilities({CLIENT_CAPABILITIES_META_KEY: {"elicitation": {"form": {}}, "roots": {}}})
+        {'elicitation': {'form': {}}}
+        >>> relayed_client_capabilities({CLIENT_CAPABILITIES_META_KEY: {}})
+        {}
+        >>> relayed_client_capabilities(None)
+        {}
+    """
+    declared = (meta or {}).get(CLIENT_CAPABILITIES_META_KEY)
+    if not isinstance(declared, dict):
+        return {}
+    return {name: declared[name] for name in RELAYED_CLIENT_CAPABILITIES if isinstance(declared.get(name), dict)}
+
+
 def validate_meta_data(meta_data: Optional[Dict[str, Any]]) -> None:
     """Enforce size, key-count, and depth limits on user-supplied meta_data (CWE-400).
 
