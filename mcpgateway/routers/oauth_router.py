@@ -2475,7 +2475,9 @@ async def _list_own_tools(db: Session, gateway: Gateway, current_user: Any, emai
     return {"status": "ok", "tools": listed, "skipped": len(skipped or []), **login}
 
 
-@oauth_router.get("/tools/{gateway_id}")
+# Not /oauth/tools/{gateway_id}: token scoping reads any "/tools/<hex>" in a path as a tool id, finds no such tool and
+# refuses every team-scoped token, which is how Hover asks as one person.
+@oauth_router.get("/own-tools/{gateway_id}")
 @require_permission(Permissions.GATEWAYS_READ)
 async def list_own_tools(
     gateway_id: str,
