@@ -2631,6 +2631,33 @@ def without_client_envelope(meta: Optional[Dict[str, Any]]) -> Optional[Dict[str
 # declaration must fit. Elicitation: an upstream's InputRequiredResult is relayed to the client, and the client's answer back.
 RELAYED_CLIENT_CAPABILITIES = {"elicitation": ElicitationCapability}
 
+# The MCP Tasks extension (protocol 2026-07-28): a tools/call may be answered with a task the client polls.
+TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+
+
+def declares_tasks(meta: Optional[Dict[str, Any]]) -> bool:
+    """Return whether a request's ``_meta`` declares the MCP Tasks extension.
+
+    The extension has no settings, so any object declares it.
+
+    Args:
+        meta: The request ``_meta`` dictionary, or ``None``.
+
+    Returns:
+        True when ``clientCapabilities.extensions`` names the extension with an object.
+
+    Examples:
+        >>> declares_tasks({CLIENT_CAPABILITIES_META_KEY: {"extensions": {TASKS_EXTENSION: {}}}})
+        True
+        >>> declares_tasks({CLIENT_CAPABILITIES_META_KEY: {"extensions": {TASKS_EXTENSION: True}}})
+        False
+        >>> declares_tasks(None)
+        False
+    """
+    declared = (meta or {}).get(CLIENT_CAPABILITIES_META_KEY)
+    extensions = declared.get("extensions") if isinstance(declared, dict) else None
+    return isinstance(extensions, dict) and isinstance(extensions.get(TASKS_EXTENSION), dict)
+
 
 def relayed_client_capabilities(meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Return the downstream client's capabilities that the gateway relays to an upstream server.
@@ -2638,7 +2665,8 @@ def relayed_client_capabilities(meta: Optional[Dict[str, Any]]) -> Dict[str, Any
     The rest of the client's envelope describes its connection to the gateway and
     is dropped (see ``without_client_envelope``). These are the exception: the
     gateway passes the feature through, so the upstream is told exactly what the
-    calling client declared.
+    calling client declared. With ``mcp_tasks_enabled`` the MCP Tasks extension is
+    relayed too, and no other extension the client declared.
 
     Args:
         meta: The downstream request ``_meta`` dictionary, or ``None``.
@@ -2667,6 +2695,8 @@ def relayed_client_capabilities(meta: Optional[Dict[str, Any]]) -> Dict[str, Any
                 relayed[name] = capability.model_validate(declared[name]).model_dump(by_alias=True, mode="json", exclude_none=True)
             except ValidationError:
                 continue
+    if settings.mcp_tasks_enabled and declares_tasks(meta):
+        relayed["extensions"] = {TASKS_EXTENSION: {}}
     return relayed
 
 

@@ -74,6 +74,7 @@ from mcpgateway import __version__
 from mcpgateway.cache.catalog_change_bus import get_listen_handler
 from mcpgateway.cache.global_config_cache import global_config_cache
 from mcpgateway.common.models import DEFAULT_SERVER_INSTRUCTIONS, LogLevel
+from mcpgateway.common.validators import declares_tasks, TASKS_EXTENSION
 from mcpgateway.common.validators import validate_meta_data as _validate_meta_data
 from mcpgateway.config import settings
 from mcpgateway.db import Gateway as DbGateway
@@ -95,6 +96,7 @@ from mcpgateway.services.mcp_apps import (
     serialize_resource_content_for_mcp,
 )
 from mcpgateway.services.mcp_catalog_service import collect_proxy_catalog, list_catalog_page, log_proxy_catalog_failure
+from mcpgateway.services.mcp_tasks import create_handle, for_client, load_handle, task_not_found, TASK_METHODS, TaskBinding, TaskOperation, TaskOwner, TaskParams
 from mcpgateway.services.metrics import (
     mcp_auth_cache_events_counter,
     oauth_verify_events_counter,
@@ -108,6 +110,7 @@ from mcpgateway.services.prompt_service import PromptNotFoundError, PromptServic
 from mcpgateway.services.resource_service import ResourceNotFoundError, ResourceService, ResourceUpstreamError, set_upstream_cache_directive, upstream_read_cache_var
 from mcpgateway.services.resource_subscription_relay import get_resource_subscription_relay, scoped_listen_bus
 from mcpgateway.services.tool_service import ToolInputRequired, ToolInvocationError, ToolNotFoundError, ToolService
+from mcpgateway.services.tool_service import ToolTaskCreated, ToolTaskRefused, ToolTaskReply, ToolTimeoutError
 from mcpgateway.transports.context import UserContext
 from mcpgateway.transports.redis_event_store import RedisEventStore
 from mcpgateway.utils.gateway_access import build_gateway_auth_headers, check_gateway_access, extract_gateway_id_from_headers, GATEWAY_ID_HEADER
@@ -479,10 +482,14 @@ class ContextForgeMCPServer(Server[Any]):
         Modern protocol versions omit the logging capability. MCP 2026-07-28
         deprecates it (SEP-2577), and ContextForge sends no request-scoped logs.
         The SDK derives it from the legacy ``logging/setLevel`` handler only.
+        With ``mcp_tasks_enabled`` they list the MCP Tasks extension: an upstream's
+        task reaches the client, which polls it here.
         """
         capabilities = super().get_capabilities(notification_options, experimental_capabilities, extensions, protocol_version=protocol_version)
         if protocol_version in MODERN_PROTOCOL_VERSIONS:
             capabilities.logging = None
+            if settings.mcp_tasks_enabled:
+                capabilities.extensions = {**(capabilities.extensions or {}), TASKS_EXTENSION: {}}
         user_context = user_context_var.get()
         extra_extensions = build_mcp_apps_capabilities(authorized=bool(user_context))
         if extra_extensions:
@@ -2105,8 +2112,9 @@ def _get_plugin_contexts_or_none() -> Tuple[Optional[GlobalContext], Optional[Pl
 # argument is also gone: v2 removed the SDK's built-in jsonschema input validation,
 # so the gateway's existing tool_service.py schema validation is the only path.
 async def call_tool(
-    name: str, arguments: dict
+    name: str, arguments: dict, *, task_op: Optional[TaskOperation] = None
 ) -> Union[
+    Dict[str, Any],
     types.CallToolResult,
     List[Union[types.TextContent, types.ImageContent, types.AudioContent, types.ResourceLink, types.EmbeddedResource]],
     Tuple[List[Union[types.TextContent, types.ImageContent, types.AudioContent, types.ResourceLink, types.EmbeddedResource]], Dict[str, Any]],
@@ -2128,12 +2136,19 @@ async def call_tool(
     :func:`_get_plugin_contexts_or_none` and forwarded to ``invoke_tool`` so that
     ``TOOL_PRE_INVOKE`` hooks share state with earlier hooks.
 
+    An upstream's task (MCP Tasks extension) comes back as the client's task answer,
+    with a handle stored for its owner. With ``task_op``, the call is a tasks/* request
+    for a task this tool made: it passes the same checks, then goes to
+    ``_forward_task_request``, and the upstream's answer comes back as a dictionary.
+
     Args:
         name (str): The name of the tool to invoke.
         arguments (dict): A dictionary of arguments to pass to the tool.
+        task_op: A tasks/* request to forward instead of calling the tool.
 
     Returns:
-        types.CallToolResult: MCP SDK CallToolResult with content and optional structuredContent.
+        types.CallToolResult: MCP SDK CallToolResult with content and optional structuredContent,
+        or a dictionary: a task answer.
 
     Raises:
         PermissionError: If the caller lacks ``tools.execute`` permission.
@@ -2144,7 +2159,7 @@ async def call_tool(
         >>> import inspect
         >>> sig = inspect.signature(call_tool)
         >>> list(sig.parameters.keys())
-        ['name', 'arguments']
+        ['name', 'arguments', 'task_op']
         >>> sig.parameters['name'].annotation
         <class 'str'>
         >>> sig.parameters['arguments'].annotation
@@ -2217,6 +2232,9 @@ async def call_tool(
         )
         if not has_execute_permission:
             raise PermissionError(_ACCESS_DENIED_MSG)
+
+    if task_op is not None:
+        return await _forward_task_request(name, arguments, task_op, request_headers, user_context, user_email, token_teams, server_id, meta_data, inbound_input_responses)
 
     # Check if we're in direct_proxy mode by looking for X-Context-Forge-Gateway-Id header
     gateway_id_from_header = extract_gateway_id_from_headers(request_headers)
@@ -2543,6 +2561,14 @@ async def call_tool(
             if structured is not None:
                 return (unstructured, structured)
             return unstructured
+    except ToolTaskCreated as created:
+        # MCP Tasks: the client polls the task by a handle bound to this caller, never by the upstream's id.
+        owner = TaskOwner(user_email, token_teams, _request_server_id_var.get())
+        gateway_arguments = {k: v for k, v in arguments.items() if k not in created.declared_arguments}
+        async with get_db() as db:
+            handle = create_handle(db, created.result, created.binding, name, gateway_arguments, owner)
+        logger.info("Tool '%s' answered with a task; handing the client its handle", name)
+        return for_client(created.result.model_dump(by_alias=True, mode="json", exclude_unset=True), handle)
     except ToolInputRequired as e:
         # 2026 MRTR: return the upstream question to the modern client, which
         # answers and retries the call with input_responses + request_state.
@@ -3984,7 +4010,7 @@ async def _adapt_call_tool(ctx: Any, params: Any) -> "types.CallToolResult":
     token = _v2_request_ctx.set(ctx)
     try:
         result = await call_tool(params.name, params.arguments or {})
-        if isinstance(result, types.InputRequiredResult):
+        if isinstance(result, (types.InputRequiredResult, dict)):
             return result
         if isinstance(result, types.CallToolResult):
             return result
@@ -3996,6 +4022,130 @@ async def _adapt_call_tool(ctx: Any, params: Any) -> "types.CallToolResult":
         return types.CallToolResult(content=[result] if result is not None else [])
     finally:
         _v2_request_ctx.reset(token)
+
+
+async def _forward_task_request(
+    name: str,
+    arguments: Dict[str, Any],
+    task_op: TaskOperation,
+    request_headers: Dict[str, Any],
+    user_context: Optional[Dict[str, Any]],
+    user_email: Optional[str],
+    token_teams: Optional[List[str]],
+    server_id: Optional[str],
+    meta_data: Optional[Dict[str, Any]],
+    input_responses: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Send a tasks/* request, which passed ``call_tool``'s checks, through the tool's access path to its upstream.
+
+    Args:
+        name: The tool that made the task.
+        arguments: The arguments its plugins see again (the call's own, outside the tool's schema).
+        task_op: The request, and where the task was made.
+        request_headers: The downstream request's headers.
+        user_context: The caller.
+        user_email: The caller's email for visibility checks.
+        token_teams: The caller's token team scope.
+        server_id: The server the request came to.
+        meta_data: The request's ``_meta``.
+        input_responses: The client's answers, for tasks/update.
+
+    Returns:
+        The upstream's answer.
+
+    Raises:
+        MCPError: ``-32602`` when the gateway refuses it: the tool, its gateway or the login on it
+            is no longer the task's, or a plugin refuses, or the login is gone. The upstream's own
+            error when it answers with one. ``-32603`` when the upstream could not be reached or
+            did not answer in time.
+    """
+    app_user_email = (user_context.get("email") or user_context.get("sub") or "unknown") if user_context else "unknown"
+    plugin_global_context, plugin_context_table = _get_plugin_contexts_or_none()
+    try:
+        async with get_db() as db:
+            await tool_service.invoke_tool(
+                db=db,
+                name=name,
+                arguments=arguments,
+                request_headers=request_headers,
+                app_user_email=app_user_email,
+                user_email=user_email,
+                token_teams=token_teams,
+                server_id=server_id,
+                meta_data=meta_data,
+                require_model_visible=True,
+                input_responses=input_responses,
+                plugin_global_context=plugin_global_context,
+                plugin_context_table=plugin_context_table,
+                task_op=task_op,
+            )
+    except ToolTaskReply as reply:
+        if reply.error is not None:
+            raise MCPError(code=reply.error.code, message=reply.error.message, data=reply.error.data) from None
+        return reply.result
+    except ToolTimeoutError:
+        raise MCPError(code=types.INTERNAL_ERROR, message="The task's server did not answer in time") from None
+    except (ToolTaskRefused, ToolNotFoundError, ToolInvocationError, PluginViolationError) as refused:
+        logger.info("%s for a task of tool '%s' refused: %s", task_op.method, name, refused)
+        raise task_not_found() from None
+    logger.warning("%s for a task of tool '%s' did not reach its server", task_op.method, name)
+    raise MCPError(code=types.INTERNAL_ERROR, message="The task's server could not be reached")
+
+
+async def _adapt_task_request(ctx: Any, params: TaskParams) -> Dict[str, Any]:
+    """Serve tasks/get, tasks/update and tasks/cancel (MCP Tasks extension) for a task an upstream made.
+
+    The handle must be the caller's own: the same person, token team scope and server
+    address as the tools/call that made it. The request then runs that tool's checks
+    again through ``call_tool``, and must lead to the same tool, gateway and upstream
+    login. Every refusal is ``-32602``, so it never shows that a handle exists; the
+    upstream's own answers and errors pass through.
+
+    Args:
+        ctx: SDK request context.
+        params: The task id, and for tasks/update the client's answers.
+
+    Returns:
+        The upstream's answer, with the handle in place of the upstream's task id.
+
+    Raises:
+        MCPError: ``-32601`` on a handshake-era connection, as without the extension;
+            ``-32021`` when the request does not declare the extension; ``-32602`` when Dock
+            refuses it; or what ``_forward_task_request`` raises.
+    """
+    if ctx.protocol_version not in MODERN_PROTOCOL_VERSIONS:
+        raise MCPError(code=types.METHOD_NOT_FOUND, message="Method not found", data=ctx.method)
+    if not declares_tasks(ctx.meta):
+        raise MCPError(
+            code=types.MISSING_REQUIRED_CLIENT_CAPABILITY,
+            message=f"The request does not declare the {TASKS_EXTENSION} extension",
+            data={"requiredCapabilities": {"extensions": {TASKS_EXTENSION: {}}}},
+        )
+    token = _v2_request_ctx.set(ctx)
+    try:
+        _, _, user_context = await _get_request_context_or_default()
+        # First-Party
+        from mcpgateway.auth_context import get_scoped_visibility_from_user_context  # pylint: disable=import-outside-toplevel
+
+        user_email, token_teams = get_scoped_visibility_from_user_context(user_context)
+        async with get_db() as db:
+            row = load_handle(db, params.task_id, TaskOwner(user_email, token_teams, _request_server_id_var.get()))
+        if row is None:
+            raise task_not_found()
+        operation = TaskOperation(ctx.method, row.upstream_task_id, TaskBinding(row.gateway_id, row.tool_id, row.upstream_login))
+        try:
+            answer = await call_tool(row.tool_name, dict(row.gateway_arguments), task_op=operation)
+        except PermissionError:
+            logger.info("%s for a task of tool '%s' refused: the caller may no longer call it", ctx.method, row.tool_name)
+            raise task_not_found() from None
+        return for_client(answer, params.task_id)
+    finally:
+        _v2_request_ctx.reset(token)
+
+
+if settings.mcp_tasks_enabled:
+    for _task_method in TASK_METHODS:
+        mcp_app.add_request_handler(_task_method, TaskParams, _adapt_task_request)
 
 
 async def _adapt_list_prompts(ctx: Any, _params: Any = None) -> "types.ListPromptsResult":
