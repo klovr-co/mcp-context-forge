@@ -37,6 +37,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp_types import CLIENT_CAPABILITIES_META_KEY
 
 # First-Party
+from mcpgateway.common.validators import MCP_ENVELOPE_META_KEYS
 from mcpgateway.config import settings
 from mcpgateway.observability import create_span, upstream_request_context
 from mcpgateway.utils.streamable_http_compat import ErrorResponseHook, UpstreamSessionInfo
@@ -69,11 +70,33 @@ def _relayed_capabilities(params: Any) -> Optional[dict[str, Any]]:
     return {key: value for key, value in declared.items() if key in _RELAYED_CAPABILITY_KEYS}
 
 
+def _drop_caller_envelope(params: Any) -> None:
+    """Remove the caller's protocol envelope from the request params, in place.
+
+    The envelope (protocol version, client info, client capabilities) describes the
+    caller's connection to the gateway, not the gateway's connection to the upstream.
+    A modern upstream session stamps its own. A handshake-era upstream must see none:
+    it rejects a body-borne version, or one that disagrees with its
+    ``MCP-Protocol-Version`` header.
+
+    Args:
+        params: Serialized request params, possibly carrying the caller's ``_meta``.
+    """
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    if not isinstance(meta, dict):
+        return
+    for key in MCP_ENVELOPE_META_KEYS:
+        meta.pop(key, None)
+    if not meta:
+        del params["_meta"]
+
+
 def keep_caller_capabilities(client: Client) -> None:
     """Make ``client`` advertise the caller's capabilities upstream instead of its own.
 
-    Requests that carry no caller-declared capabilities (legacy callers) and legacy
-    upstreams (whose handshake stamp writes no capabilities key) are left untouched.
+    The rest of the caller's envelope never goes upstream. Requests that carry no
+    caller-declared capabilities (legacy callers) and legacy upstreams (whose
+    handshake stamp writes no capabilities key) get no capabilities from the caller.
 
     Args:
         client: A connected ``mcp.Client``.
@@ -82,13 +105,14 @@ def keep_caller_capabilities(client: Client) -> None:
     sdk_stamp = session._stamp  # pylint: disable=protected-access
 
     def stamp(data: dict[str, Any], opts: Any) -> None:
-        """Run the SDK stamp, then restore the caller's relayable capabilities.
+        """Drop the caller's envelope, run the SDK stamp, then restore the caller's relayable capabilities.
 
         Args:
             data: The serialized request about to be sent.
             opts: The SDK's per-call options, passed through untouched.
         """
         caller = _relayed_capabilities(data.get("params"))
+        _drop_caller_envelope(data.get("params"))
         sdk_stamp(data, opts)
         meta = (data.get("params") or {}).get("_meta")
         if caller is not None and isinstance(meta, dict) and CLIENT_CAPABILITIES_META_KEY in meta:
