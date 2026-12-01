@@ -1259,6 +1259,9 @@ class _FakeClientSession:
     ``session.initialize()`` directly fails here with AttributeError.
     """
 
+    def _stamp(self, data, opts):
+        """The post-handshake request stamp, which the registry wraps to relay the caller's capabilities."""
+
 
 class _FakeClient:
     """Async-CM stand-in for ``mcp.client.Client``.
