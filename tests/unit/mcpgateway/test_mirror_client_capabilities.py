@@ -87,14 +87,13 @@ def test_modern_stamp_sends_the_gateways_own_set_when_the_caller_declared_none()
     assert data["params"]["_meta"][CLIENT_CAPABILITIES_META_KEY] == {}
 
 
-def test_handshake_stamp_is_left_alone_for_a_legacy_upstream():
+def test_a_legacy_upstream_gets_none_of_the_callers_envelope():
     session = _hooked_session(_make_handshake_stamp(LEGACY))
-    data = _modern_request({CLIENT_CAPABILITIES_META_KEY: {"elicitation": {"form": {}}}})
-    before = dict(data["params"]["_meta"])
+    data = _modern_request({CLIENT_CAPABILITIES_META_KEY: {"elicitation": {"form": {}}}, "traceparent": "00-abc"})
 
     session._stamp(data, {})
 
-    assert data["params"]["_meta"] == before
+    assert data["params"]["_meta"] == {"traceparent": "00-abc"}
 
 
 # --------------------------------------------------------------------------- #
