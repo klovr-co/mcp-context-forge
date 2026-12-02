@@ -80,6 +80,7 @@ from mcpgateway.db import Tool as DbTool
 from mcpgateway.db import SessionLocal
 from mcpgateway.middleware.rbac import _ACCESS_DENIED_MSG
 from mcpgateway.utils.gateway_arguments import with_gateway_arguments
+from mcpgateway.utils.listed_titles import with_listed_title
 from mcpgateway.observability import create_span, inject_trace_context_headers, set_span_attribute
 from mcpgateway.plugins.tool_list import filter_listed_tools
 from mcpgateway.services.completion_service import CompletionError, CompletionService, completion_error_code
@@ -355,6 +356,7 @@ def _to_mcp_tool(tool: Any, *, name: Optional[str] = None) -> types.Tool:
         "annotations": tool.annotations,
     }
     apply_tool_meta(payload, getattr(tool, "extension_metadata", None))
+    with_listed_title(payload, getattr(tool, "id", None))
     return types.Tool.model_validate({key: value for key, value in payload.items() if value is not None})
 
 

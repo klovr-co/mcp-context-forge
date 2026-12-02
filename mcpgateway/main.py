@@ -132,6 +132,7 @@ from mcpgateway.plugins.violation_codes import PLUGIN_VIOLATION_CODE_MAPPING, Pl
 from mcpgateway.routers.openapi_schema_router import router as openapi_schema_router
 from mcpgateway.routers.server_well_known import router as server_well_known_router
 from mcpgateway.utils.gateway_arguments import with_gateway_arguments
+from mcpgateway.utils.listed_titles import with_listed_title
 from mcpgateway.routers.well_known import router as well_known_router
 from mcpgateway.schemas import (
     A2AAgentCreate,
@@ -961,6 +962,7 @@ def _serialize_mcp_tool_definition(tool: Any) -> Dict[str, Any]:
 
     extension_metadata = data.get("extensionMetadata") or data.get("extension_metadata") or getattr(tool, "extension_metadata", None)
     apply_tool_meta(payload, extension_metadata)
+    with_listed_title(payload, data.get("id", getattr(tool, "id", None)))
 
     return {key: value for key, value in payload.items() if value is not None}
 
