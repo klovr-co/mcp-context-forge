@@ -8,7 +8,8 @@ The ``tool_list`` plugin hook.
 Plugins registered on ``tool_list`` see the tools a caller is about to receive
 from ``tools/list`` and can drop some of them, for example to hide tools a
 policy engine would refuse at call time.  A plugin can only narrow the list:
-tools it adds or renames are ignored.  Hiding a tool does not block calls to
+tools it adds or renames are ignored.  It may change a kept tool's ``title``
+for this listing (the name stays).  Hiding a tool does not block calls to
 it; pair the plugin with a ``tool_pre_invoke`` check for that.
 
 Examples:
@@ -36,6 +37,7 @@ from mcpgateway.config import settings
 from mcpgateway.plugins import DEFAULT_SERVER_ID, get_plugin_manager
 from mcpgateway.utils.correlation_id import get_correlation_id
 from mcpgateway.utils.gateway_arguments import listed_gateway_arguments
+from mcpgateway.utils.listed_titles import listed_titles, own_title
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,8 @@ class ToolListItem(BaseModel):
         gateway_arguments: Set by a plugin to replace the gateway arguments listed for this
             tool and caller, as {name: JSON schema}; ``{}`` lists none. None keeps the defaults.
         required_gateway_arguments: Gateway arguments to list as required for this tool.
+        title: The title the caller sees. Starts as the tool's own (``title``, else
+            ``annotations.title``); a plugin may replace it for this listing.
     """
 
     id: str
@@ -65,6 +69,7 @@ class ToolListItem(BaseModel):
     team_id: Optional[str] = None
     gateway_arguments: Optional[dict[str, dict[str, Any]]] = None
     required_gateway_arguments: list[str] = []
+    title: Optional[str] = None
 
 
 class ToolListPayload(PluginPayload):
@@ -107,6 +112,7 @@ def _as_item(tool: object) -> ToolListItem:
         original_name=getattr(tool, "original_name", None),
         gateway_id=getattr(tool, "gateway_id", None),
         team_id=getattr(tool, "team_id", None),
+        title=own_title(tool),
     )
 
 
@@ -136,6 +142,7 @@ async def filter_listed_tools(tools: Sequence[T], *, server_id: Optional[str], u
         ['a']
     """
     listed_gateway_arguments(None)
+    listed_titles(None)
     if not tools:
         return list(tools)
     plugin_manager = await get_plugin_manager(server_id or DEFAULT_SERVER_ID)
@@ -156,6 +163,8 @@ async def filter_listed_tools(tools: Sequence[T], *, server_id: Optional[str], u
             if item.gateway_arguments is not None or item.required_gateway_arguments
         }
     )
+    titles = {str(getattr(tool, "id")): own_title(tool) for tool in tools}
+    listed_titles({item.id: item.title for item in result.modified_payload.tools if item.title and item.title != titles.get(item.id)} or None)
     filtered = [tool for tool in tools if str(getattr(tool, "id")) in kept]
     if len(filtered) != len(tools):
         logger.debug("tool_list plugins hid %d of %d tools for %s", len(tools) - len(filtered), len(tools), user_email)
