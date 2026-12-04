@@ -868,6 +868,36 @@ async def test_a_task_made_on_a_reused_downstream_session_runs_on_its_own_login(
 
 
 @pytest.mark.asyncio
+async def test_a_task_made_after_the_client_certificate_is_replaced_runs_on_a_session_opened_with_the_new_one(gateway_db, gateway_rows, monkeypatch):
+    """A downstream session called the connector with its first client certificate; an admin replaces the certificate,
+    and the same downstream session makes a task. The task runs on an upstream session opened after the replacement,
+    never on the one opened with the old certificate, so the certificate its handle records is the one it ran on.
+
+    The upstream session registry keys sessions by the call's TLS client identity too (fix/session-per-login).
+    """
+    registry = UpstreamSessionRegistry(session_factory=in_process_registry_session)
+    monkeypatch.setattr("mcpgateway.services.tool_service.get_upstream_session_registry", lambda: registry)
+    REGISTRY_REQUESTS.clear()
+    REGISTRY_OPENED.clear()
+    tool = gateway_rows("a", f"reports-{uuid.uuid4().hex[:6]}", owner="a-admin@example.com", client_cert="CERTIFICATE-1", client_key="KEY-1")
+    downstream = {"mcp-session-id": "downstream-" + uuid.uuid4().hex}
+    try:
+        assert (await invoke(gateway_db, tool.name, meta=NO_TASKS, request_headers=downstream)).content[0].text == "report:7:inline"
+        gateway = gateway_db.get(DbGateway, tool.gateway_id)
+        gateway.client_cert = "CERTIFICATE-2"
+        gateway_db.commit()
+        await tool_lookup_cache.invalidate(tool.name, gateway_id=str(tool.gateway_id))
+        with pytest.raises(ToolTaskCreated) as created:
+            await invoke(gateway_db, tool.name, request_headers=downstream)
+    finally:
+        await registry.close_all()
+    assert CONNECTED == [], "every upstream session came from the registry"
+    assert ":tls:" in created.value.binding.upstream_login
+    calls = [(number, method) for number, _login, method in REGISTRY_REQUESTS if method == "tools/call"]
+    assert calls == [(0, "tools/call"), (1, "tools/call")], "the task's call went out on a session opened after the replacement"
+
+
+@pytest.mark.asyncio
 async def test_a_direct_proxy_call_never_relays_tasks_and_answers_inline(gateway_db, gateway_rows, monkeypatch):
     """A direct-proxy gateway passes the call through without working out a login, so the call is never a task."""
     tool = gateway_rows("a", f"reports-{uuid.uuid4().hex[:6]}", owner="a-admin@example.com")
