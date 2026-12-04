@@ -6816,6 +6816,7 @@ class ToolService(BaseService):
                                         headers=headers,
                                         transport_type=transport_type,
                                         httpx_client_factory=with_sigv4_auth(get_httpx_client_factory, gateway_sigv4_auth),
+                                        tls_identity={"client_cert": _client_cert_value, "client_key": _client_key_value, "ca_certificate": gateway_ca_cert},
                                     )
                                     request_headers = None
                                 else:

@@ -219,6 +219,29 @@ async def test_a_login_in_a_common_header_name_still_separates_sessions(registry
 
 
 @pytest.mark.asyncio
+async def test_a_replaced_client_certificate_never_reuses_the_session_opened_with_the_old_one(registry, factory_and_records):
+    """Same downstream session, gateway and headers: once the gateway's client certificate is replaced, a call gets an
+    upstream session opened with the new one, and the session opened with the old one is never handed out for it."""
+    _, created = factory_and_records
+
+    async def call(certificate: str):
+        async with registry.acquire(
+            downstream_session_id="s1",
+            gateway_id="g1",
+            url="https://upstream/mcp",
+            headers={"Authorization": "Bearer shared", "x-mcp-session-id": "s1"},
+            transport_type=TransportType.STREAMABLE_HTTP,
+            tls_identity={"client_cert": certificate, "client_key": "KEY", "ca_certificate": "CA"},
+        ) as upstream:
+            return upstream.session
+
+    old = await call("CERTIFICATE-1")
+    new = await call("CERTIFICATE-2")
+    assert len(created) == 2 and new is not old
+    assert await call("CERTIFICATE-2") is new
+
+
+@pytest.mark.asyncio
 async def test_isolation_different_downstream_sessions_get_different_upstream_sessions(registry, factory_and_records):
     """The core #4205 invariant: session A must not share upstream with session B."""
     _, created = factory_and_records
