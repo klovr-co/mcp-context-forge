@@ -26,6 +26,7 @@ from mcpgateway.config import Settings
 from mcpgateway.config import settings as gateway_settings
 from mcpgateway.db import Gateway, OAuthToken
 from mcpgateway.services.encryption_service import get_encryption_service
+from mcpgateway.services.mcp_tasks import keep_login_generation
 from mcpgateway.services.oauth_manager import OAuthError, OAuthInvalidGrantError, OAuthManager, parse_expires_in
 
 from .base import AbstractTokenBackend, AccessTokenDetails, TokenReauthorizationRequired, TokenRecord, ValidationToken
@@ -693,14 +694,16 @@ class DatabaseTokenBackend(AbstractTokenBackend):
             if gateway_settings.mcp_tasks_enabled:
                 # A refresh never puts an older sign-in's token back over a newer one: when a fresh authorization
                 # (or another refresh) rewrote the row while this one waited on the provider, the row keeps what it
-                # holds, so a stored token and the sign-in generation written with it stay together. Every write sets
-                # updated_at; the tokens alone can't tell, since a vendor may hand out the same refresh token again.
+                # holds, and so does its MCP Tasks login generation. Every write sets updated_at; the tokens alone
+                # can't tell, since a vendor may hand out the same refresh token again.
                 started_from = (token_record.access_token, token_record.refresh_token, token_record.updated_at)
                 self.db.refresh(token_record, with_for_update=True)
                 if (token_record.access_token, token_record.refresh_token, token_record.updated_at) != started_from:
                     current = token_record.access_token
                     self.db.commit()
                     return await self.encryption.decrypt_secret_async(current) if self.encryption else current
+                # The refreshed token is the same sign-in: its generation carries over, committed with the token below.
+                keep_login_generation(self.db, token_record.gateway_id, token_record.app_user_email, encrypted_access)
 
             # Update the token record
             token_record.access_token = encrypted_access

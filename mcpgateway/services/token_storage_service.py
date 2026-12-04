@@ -17,8 +17,6 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from mcpgateway.config import get_settings
-from mcpgateway.config import settings as gateway_settings
-from mcpgateway.services.mcp_tasks import new_login_generation
 from mcpgateway.services.token_backends.base import ValidationToken
 
 # Import backends
@@ -254,14 +252,6 @@ class TokenStorageService:
     ) -> TokenRecord:
         """Store OAuth tokens for a gateway-user combination.
 
-        Only a fresh authorization stores tokens here (both OAuth callbacks); a token refresh
-        updates the stored row in its backend. So this is where the stored login gets a new
-        generation, which ends MCP tasks bound to the credentials it replaces. With MCP Tasks on,
-        the generation is written in the same transaction as the token (the database backend
-        commits both), and a sign-in that can't write it fails. With Tasks off nothing here touches
-        Tasks and the generation stays as it is, so handles made before Tasks were switched off
-        must be cleared before they are switched on again.
-
         Args:
             gateway_id: ID of the gateway
             user_id: OAuth provider user ID
@@ -279,8 +269,6 @@ class TokenStorageService:
         Raises:
             OAuthError: If token storage fails
         """
-        if gateway_settings.mcp_tasks_enabled:
-            new_login_generation(self.db, gateway_id, app_user_email, commit=False)
         team_id = self._get_team_id(gateway_id, app_user_email)
         return await self._backend.store_tokens(
             gateway_id=gateway_id,
