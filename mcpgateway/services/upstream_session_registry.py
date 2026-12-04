@@ -190,14 +190,19 @@ SessionKey = tuple[str, str, str]
 _GATEWAY_SET_HEADERS = frozenset({"mcp-session-id", "x-mcp-session-id", "traceparent", "tracestate", "baggage"})
 
 
-def login_fingerprint(headers: Optional[Mapping[str, str]]) -> str:
-    """Fingerprint the headers that can carry a login, so sessions opened with different logins never mix.
+def login_fingerprint(headers: Optional[Mapping[str, str]], tls_identity: Optional[Mapping[str, Optional[str]]] = None) -> str:
+    """Fingerprint what can carry a login, so sessions opened with different logins never mix.
+
+    A login is the headers the session is opened with and the TLS client identity its HTTP
+    client presents (client certificate, key and CA), so a replaced certificate never reuses
+    a session opened with the old one.
 
     Args:
         headers: Headers the upstream session would be opened with.
+        tls_identity: The TLS client identity the session's HTTP client is built with, by name.
 
     Returns:
-        A short hex digest, or ``""`` when every header is one the gateway sets itself.
+        A short hex digest, or ``""`` when every header is one the gateway sets itself and there is no TLS identity.
 
     Examples:
         >>> login_fingerprint(None)
@@ -210,14 +215,20 @@ def login_fingerprint(headers: Optional[Mapping[str, str]]) -> str:
         ''
         >>> login_fingerprint({"X-Tenant-Pass": "a"}) == login_fingerprint({"X-Tenant-Pass": "b"})
         False
+        >>> login_fingerprint(None, {"client_cert": None, "client_key": None})
+        ''
+        >>> login_fingerprint(None, {"client_cert": "CERT-1"}) == login_fingerprint(None, {"client_cert": "CERT-2"})
+        False
     """
-    if not headers:
-        return ""
-    credentials = sorted((name.lower(), value) for name, value in headers.items() if name.lower() not in _GATEWAY_SET_HEADERS)
-    if not credentials:
+    credentials = sorted((name.lower(), value) for name, value in (headers or {}).items() if name.lower() not in _GATEWAY_SET_HEADERS)
+    identity = sorted((name, value) for name, value in (tls_identity or {}).items() if value)
+    if not credentials and not identity:
         return ""
     digest = hashlib.sha256()
     for name, value in credentials:
+        digest.update(f"{name}\0{value}\0".encode())
+    digest.update(b"\1")  # headers end here: a header can't pass for a TLS field
+    for name, value in identity:
         digest.update(f"{name}\0{value}\0".encode())
     return digest.hexdigest()[:32]
 
@@ -953,13 +964,17 @@ class UpstreamSessionRegistry:
         headers: Optional[dict[str, str]],
         transport_type: TransportType,
         httpx_client_factory: Optional[HttpxClientFactory] = None,
+        tls_identity: Optional[Mapping[str, Optional[str]]] = None,
     ) -> AsyncIterator[UpstreamSession]:
         """Get or create the upstream session for ``(downstream_session_id, gateway_id, login)``.
 
-        ``login`` fingerprints the credential headers, so a call that carries a
-        different login (another account's token, or a refreshed one) gets its
-        own upstream session instead of riding one opened with other credentials.
-        Sessions for earlier logins close with the downstream session (``evict_session``).
+        ``login`` fingerprints the credential headers and ``tls_identity``, so a call that
+        carries a different login (another account's token, a refreshed one, or a replaced
+        client certificate) gets its own upstream session instead of riding one opened with
+        other credentials. ``tls_identity`` names the client certificate, key and CA that
+        ``httpx_client_factory`` builds its client with; a caller whose factory presents
+        none leaves it out. Sessions for earlier logins close with the downstream session
+        (``evict_session``).
 
         Concurrent acquires for the same key serialize on the per-key lock
         across the check-or-create phase, then on the per-session operation lock
@@ -970,7 +985,7 @@ class UpstreamSessionRegistry:
         if not gateway_id:
             raise ValueError("gateway_id is required")
 
-        key = (downstream_session_id, gateway_id, login_fingerprint(headers))
+        key = (downstream_session_id, gateway_id, login_fingerprint(headers, tls_identity))
         key_lock = await self._get_key_lock(key)
 
         async with key_lock:
