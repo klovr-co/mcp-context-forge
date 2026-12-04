@@ -20,9 +20,11 @@ the request reaches the upstream, the upstream's own answer or error goes back a
 
 The login is worked out at call time from the credentials the call really goes out on:
 - a per-person stored token (the gateway and the user it belongs to) with that stored login's
-  generation, which a fresh authorization replaces and a token refresh doesn't
-  (``new_login_generation``, called where authorizations store their tokens, and only with Tasks
-  on: handles made before Tasks were switched off must be cleared before they are switched on again);
+  generation. A generation counts only for the stored token it was recorded for: a token stored
+  any other way than by a token refresh with Tasks on (a fresh authorization, or anything written
+  while Tasks were off) gets a new generation the next time it is read (``stored_login_pair``),
+  and a refresh with Tasks on carries the generation over (``keep_login_generation``). So no
+  sign-in, with Tasks on or off, runs Tasks code, and no handle outlives the token it ran on;
 - admin-set credentials every caller shares, by a keyed digest of the stored credential, so
   replacing the key changes the login;
 - plus a keyed digest of the gateway's TLS client certificate, key and CA when it has them.
@@ -48,7 +50,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tupl
 from mcp.shared.exceptions import MCPError
 import mcp_types as types
 from pydantic import ConfigDict, Field
-from sqlalchemy import and_, Column, DateTime, delete, func, inspect, JSON, MetaData, select, String, Table, Text
+from sqlalchemy import and_, Column, DateTime, delete, func, inspect, JSON, MetaData, select, String, Table, Text, update
 from sqlalchemy.engine import Row
 from sqlalchemy.exc import DatabaseError
 from sqlalchemy.orm import Session
@@ -175,9 +177,9 @@ def gateway_credentials(
         >>> gateway_credentials("k", "bearer", None, None, {"Authorization": "Bearer a"}, "g1", "ann@example.com", False, "db").shared_digest is not None
         True
         >>> gateway_credentials("k", "oauth", "token-exchange", {}, {}, "g1", "ann@example.com", False, "db")
-        GatewayCredentials(stored_login=None, shared_digest=None)
+        GatewayCredentials(stored_login=None, shared_digest=None, transport_digest=None)
         >>> gateway_credentials("k", "bearer", None, None, {}, "g1", "ann@example.com", False, "vault")
-        GatewayCredentials(stored_login=None, shared_digest=None)
+        GatewayCredentials(stored_login=None, shared_digest=None, transport_digest=None)
     """
     if token_backend == "vault":  # nosec B105 - per-user secrets Vault keeps: no generation to bind to
         return GatewayCredentials()
@@ -204,11 +206,11 @@ async def bound_login(
     """Name the login a call goes out on, after the ``tool_pre_invoke`` plugins ran, so a task stays on it.
 
     A stored login's generation is the one current for the very token on the call: one statement
-    reads the stored token and its generation together (``stored_login_pair``), and the token the
-    call carries must be that stored token. A fresh authorization writes both in one transaction,
-    and a refresh never rewrites a row a newer authorization stored (the token backend's refresh),
-    so a stored token and its generation always belong together. A token the call carries that the
-    store no longer holds (a refresh or a sign-in in between) can't be bound.
+    reads the stored token and its generation together (``stored_login_pair``), a generation counts
+    only for the stored token it was recorded for, and the token the call carries must be that stored
+    token. A refresh carries the generation over in the transaction that stores the refreshed token,
+    and never rewrites a row a newer authorization stored (the token backend's refresh). A token the
+    call carries that the store no longer holds (a refresh or a sign-in in between) can't be bound.
 
     A plugin that put another stored login's token on the call names that stored login, its
     gateway id and user, under ``upstream_login``. The name is trusted to say which stored login
@@ -299,14 +301,15 @@ task_handles = Table(
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
 )
-# A stored login's generation (a gateway and the user its stored token belongs to). A fresh authorization replaces it;
-# a token refresh doesn't. Same versioning rule as the handles.
+# A stored login's generation (a gateway and the user its stored token belongs to), with a digest of the stored token it
+# was recorded for. Same versioning rule as the handles: v1 kept no digest, and its generations are never read.
 login_generations = Table(
-    "mcp_login_generations_v1",
+    "mcp_login_generations_v2",
     _metadata,
     Column("gateway_id", String(64), primary_key=True),
     Column("user_email", String(255), primary_key=True),
     Column("generation", String(64), nullable=False),
+    Column("token_digest", String(64), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
 # The gateway's own stored per-person tokens (oauth_tokens), only the columns read here; never created by this module.
@@ -341,89 +344,114 @@ def _ensure_table(db: Session) -> None:
     _ready_binds.add(bind)
 
 
-def _insert_generation(db: Session, gateway_id: str, user: str, replace: bool) -> None:
-    """Give a stored login a new generation in one statement: replace any it has, or only add one when it has none.
+def _token_digest(stored_token: str) -> str:
+    """Name a stored token as stored without keeping it. Stored tokens are encrypted with a fresh nonce, so every write differs.
+
+    Args:
+        stored_token: The token as the gateway stores it.
+
+    Returns:
+        32 hex characters.
+
+    Examples:
+        >>> _token_digest("a") == _token_digest("a"), _token_digest("a") == _token_digest("b")
+        (True, False)
+    """
+    return hashlib.sha256(stored_token.encode()).hexdigest()[:32]
+
+
+def _login_key(gateway_id: str, user: str) -> Any:
+    """Return the condition that picks a stored login's generation row.
+
+    Args:
+        gateway_id: The gateway the stored token is for.
+        user: The user it belongs to.
+
+    Returns:
+        A SQL condition.
+    """
+    return and_(login_generations.c.gateway_id == gateway_id, login_generations.c.user_email == user.lower())
+
+
+def _start_generation(db: Session, gateway_id: str, user: str, stored_token: str, recorded: Optional[str]) -> None:
+    """Give a stored login a new generation for the token it stores now, unless another worker has just done so.
+
+    The write happens only while the row still holds what the caller read (``recorded``, or no row), so two
+    workers that read the same newly stored token at once agree on one generation.
 
     Args:
         db: A session on the gateway's database (Postgres or SQLite).
         gateway_id: The gateway the stored token is for.
         user: The user it belongs to.
-        replace: Replace an existing generation (a fresh authorization) rather than keep it (a first read).
+        stored_token: The token stored now, as stored.
+        recorded: The token digest the row held when read; None when there was no row.
     """
-    dialect = db.get_bind().dialect.name
-    if dialect == "postgresql":
+    values = {"generation": secrets.token_urlsafe(12), "token_digest": _token_digest(stored_token), "updated_at": datetime.now(timezone.utc)}
+    if recorded is not None:
+        db.execute(update(login_generations).where(_login_key(gateway_id, user), login_generations.c.token_digest == recorded).values(**values))
+        return
+    if db.get_bind().dialect.name == "postgresql":
         # Third-Party
         from sqlalchemy.dialects.postgresql import insert  # pylint: disable=import-outside-toplevel
     else:
         # Third-Party
         from sqlalchemy.dialects.sqlite import insert  # pylint: disable=import-outside-toplevel
-    values = {"gateway_id": gateway_id, "user_email": user.lower(), "generation": secrets.token_urlsafe(12), "updated_at": datetime.now(timezone.utc)}
-    statement = insert(login_generations).values(**values)
     keys = [login_generations.c.gateway_id, login_generations.c.user_email]
-    if replace:
-        statement = statement.on_conflict_do_update(index_elements=keys, set_={"generation": values["generation"], "updated_at": values["updated_at"]})
-    else:
-        statement = statement.on_conflict_do_nothing(index_elements=keys)
-    db.execute(statement)
-
-
-def login_generation(db: Session, gateway_id: str, user: str) -> str:
-    """Return a stored login's current generation; a login with none yet gets one, so no backfill is needed.
-
-    Args:
-        db: A session on the gateway's database.
-        gateway_id: The gateway the stored token is for.
-        user: The user it belongs to.
-
-    Returns:
-        The generation.
-    """
-    _ensure_table(db)
-    key = (login_generations.c.gateway_id == gateway_id) & (login_generations.c.user_email == user.lower())
-    current = db.execute(select(login_generations.c.generation).where(key)).scalar()
-    if current is None:
-        _insert_generation(db, gateway_id, user, replace=False)
-        db.commit()
-        current = db.execute(select(login_generations.c.generation).where(key)).scalar_one()
-    return current
+    db.execute(insert(login_generations).values(gateway_id=gateway_id, user_email=user.lower(), **values).on_conflict_do_nothing(index_elements=keys))
 
 
 def stored_login_pair(db: Session, gateway_id: str, user: str) -> Optional[Tuple[str, str]]:
     """Read a stored login's token (as stored) and its generation in one statement, so the two belong together.
 
+    A generation counts only for the stored token it was recorded for. When the stored token is another one (a fresh
+    authorization stored it, or anything did while Tasks were off), the login gets a new generation here first, which
+    ends the tasks bound to the old one. A stored login read for the first time gets its first generation the same way.
+
     Args:
         db: A session on the gateway's database.
         gateway_id: The gateway the stored token is for.
         user: The user it belongs to.
 
     Returns:
-        (stored token, generation), or None when there isn't exactly one stored token.
-    """
-    login_generation(db, gateway_id, user)  # a stored login with no generation yet gets one
-    joined = stored_tokens.join(login_generations, and_(login_generations.c.gateway_id == stored_tokens.c.gateway_id, login_generations.c.user_email == func.lower(stored_tokens.c.app_user_email)))
-    rows = db.execute(
-        select(stored_tokens.c.access_token, login_generations.c.generation).select_from(joined).where(stored_tokens.c.gateway_id == gateway_id, func.lower(stored_tokens.c.app_user_email) == user.lower())
-    ).all()
-    return (rows[0][0], rows[0][1]) if len(rows) == 1 else None
-
-
-def new_login_generation(db: Session, gateway_id: str, user: str, commit: bool = True) -> None:
-    """Replace a stored login's generation: a fresh authorization is storing new credentials for it.
-
-    With Tasks on, the caller stores the credentials in the same transaction (``commit=False``), so
-    the new generation and the new token commit together or not at all. A task bound to the old
-    generation answers "Task not found" from then on.
-
-    Args:
-        db: A session on the gateway's database.
-        gateway_id: The gateway the stored token is for.
-        user: The user it belongs to.
-        commit: Commit here; False leaves it to the caller's transaction.
+        (stored token, generation), or None when there isn't exactly one stored token, or it changed again meanwhile.
     """
     _ensure_table(db)
-    _insert_generation(db, gateway_id, user, replace=True)
-    if commit:
+    joined = stored_tokens.outerjoin(login_generations, and_(login_generations.c.gateway_id == stored_tokens.c.gateway_id, login_generations.c.user_email == func.lower(stored_tokens.c.app_user_email)))
+    pair = (
+        select(stored_tokens.c.access_token, login_generations.c.generation, login_generations.c.token_digest)
+        .select_from(joined)
+        .where(stored_tokens.c.gateway_id == gateway_id, func.lower(stored_tokens.c.app_user_email) == user.lower())
+    )
+    for _ in range(2):
+        rows = db.execute(pair).all()
+        if len(rows) != 1 or not rows[0].access_token:
+            return None
+        token, generation, recorded = rows[0]
+        if recorded == _token_digest(token):
+            return token, generation
+        _start_generation(db, gateway_id, user, token, recorded)
         db.commit()
+    return None
+
+
+def keep_login_generation(db: Session, gateway_id: str, user: str, refreshed_token: str) -> None:
+    """Carry a stored login's generation over to its refreshed token, in the transaction that stores it (a token refresh with Tasks on).
+
+    Only a generation recorded for the token the refresh replaces is carried over. One recorded for another token
+    belongs to a write the refresh never saw, so the next read starts a new generation instead.
+
+    Args:
+        db: A session on the gateway's database, in the transaction that stores the refreshed token, before it does.
+        gateway_id: The gateway the stored token is for.
+        user: The user it belongs to.
+        refreshed_token: The refreshed token, as it will be stored.
+    """
+    _ensure_table(db)
+    replaced = db.execute(select(stored_tokens.c.access_token).where(stored_tokens.c.gateway_id == gateway_id, func.lower(stored_tokens.c.app_user_email) == user.lower())).scalar()
+    if not replaced:
+        return
+    carried = and_(_login_key(gateway_id, user), login_generations.c.token_digest == _token_digest(replaced))
+    db.execute(update(login_generations).where(carried).values(token_digest=_token_digest(refreshed_token), updated_at=datetime.now(timezone.utc)))
 
 
 def create_handle(db: Session, task: UpstreamTask, binding: TaskBinding, tool_name: str, gateway_arguments: Dict[str, Any], owner: TaskOwner) -> str:

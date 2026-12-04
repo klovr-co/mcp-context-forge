@@ -41,7 +41,7 @@ from mcpgateway.config import settings
 from mcpgateway.db import Gateway as DbGateway
 from mcpgateway.db import Tool as DbTool
 from mcpgateway.plugins.policy import HOOK_PAYLOAD_POLICIES
-from mcpgateway.services.mcp_tasks import create_handle, for_client, load_handle, login_generation, login_generations, stored_login_pair, task_handles
+from mcpgateway.services.mcp_tasks import create_handle, for_client, load_handle, login_generations, stored_login_pair, task_handles
 from mcpgateway.services.mcp_tasks import TaskBinding, TaskOperation, TaskOwner, TaskParams, UPSTREAM_LOGIN, UpstreamTask
 from mcpgateway.services.tool_service import _call_upstream_tool, ToolInputRequired, ToolInvocationError, ToolNotFoundError, ToolService, ToolTaskCreated, ToolTaskRefused, ToolTaskReply, ToolTimeoutError
 from mcpgateway.services.token_backends.db_backend import DatabaseTokenBackend
@@ -415,6 +415,11 @@ async def authorize(db, gateway_id, user, token):
                                                refresh_token="refresh-1", expires_in=3600, scopes=[])
 
 
+def login_generation(db, gateway_id, user):
+    """The stored login's generation, as a call or a poll reads it with its stored token."""
+    return stored_login_pair(db, gateway_id, user)[1]
+
+
 def expire(db, gateway_id, user, monkeypatch, refreshed):
     """The stored token expires; the vendor answers the next refresh with ``refreshed``."""
     db.execute(text("update oauth_tokens set expires_at = :past where gateway_id = :g and app_user_email = :u"),
@@ -595,29 +600,57 @@ async def test_a_plugin_that_changes_credentials_without_naming_a_stored_login_r
 
 
 @pytest.mark.asyncio
-async def test_only_a_fresh_authorization_moves_a_stored_logins_generation(gateway_db, gateway_rows, monkeypatch):
-    """On the real token storage: storing a fresh authorization's tokens gives the stored login a new generation, a
-    refresh doesn't. With Tasks off, an authorization leaves it as it is."""
+async def test_only_a_token_refresh_with_tasks_on_keeps_a_stored_logins_generation(gateway_db, gateway_rows, monkeypatch):
+    """On the real token storage: a refresh with Tasks on keeps the stored login's generation; a fresh authorization,
+    and a refresh made while Tasks were off, give it a new one."""
     tool = gateway_rows("a", f"reports-{uuid.uuid4().hex[:6]}", owner="a-admin@example.com", auth_type="oauth", oauth_config=AUTHORIZATION_CODE)
     gateway = str(tool.gateway_id)
     await authorize(gateway_db, gateway, "ann@example.com", "first")
     first = login_generation(gateway_db, gateway, "Ann@Example.com")
+    assert login_generation(gateway_db, gateway, "ann@example.com") == first, "reading keeps it"
     expire(gateway_db, gateway, "ann@example.com", monkeypatch, refreshed="refreshed")
     assert await TokenStorageService(gateway_db).get_user_token(gateway, "ann@example.com") == "refreshed"
     assert login_generation(gateway_db, gateway, "ann@example.com") == first, "a refresh keeps the generation"
     await authorize(gateway_db, gateway, "ann@example.com", "second")
-    assert login_generation(gateway_db, gateway, "ann@example.com") != first, "a fresh authorization replaces it"
-    monkeypatch.setattr(settings, "mcp_tasks_enabled", False)
     second = login_generation(gateway_db, gateway, "ann@example.com")
-    await authorize(gateway_db, gateway, "ann@example.com", "third")
-    assert login_generation(gateway_db, gateway, "ann@example.com") == second, "with Tasks off a sign-in runs no Tasks code"
+    assert second != first, "a fresh authorization replaces it"
+
+    monkeypatch.setattr(settings, "mcp_tasks_enabled", False)
+    expire(gateway_db, gateway, "ann@example.com", monkeypatch, refreshed="refreshed-while-off")
+    assert await TokenStorageService(gateway_db).get_user_token(gateway, "ann@example.com") == "refreshed-while-off"
+    monkeypatch.setattr(settings, "mcp_tasks_enabled", True)
+    assert login_generation(gateway_db, gateway, "ann@example.com") not in (first, second), "a refresh with Tasks off can't carry it over"
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_made_while_tasks_were_off_ends_the_tasks_made_before(gateway_db, gateway_rows, monkeypatch):
+    """Ann makes a task, Tasks are switched off, she signs in again (perhaps as another account at the vendor), and Tasks
+    are switched on again: the task's polls are refused, though the sign-in ran no Tasks code. An off period without a
+    sign-in ends nothing."""
+    tool = gateway_rows("a", f"reports-{uuid.uuid4().hex[:6]}", owner="a-admin@example.com", auth_type="oauth", oauth_config=AUTHORIZATION_CODE)
+    gateway = str(tool.gateway_id)
+    await authorize(gateway_db, gateway, "ann@example.com", "account-a")
+    with pytest.raises(ToolTaskCreated) as created:
+        await invoke(gateway_db, tool.name)
+    binding, upstream_id = created.value.binding, created.value.result.task_id
+
+    monkeypatch.setattr(settings, "mcp_tasks_enabled", False)
+    monkeypatch.setattr(settings, "mcp_tasks_enabled", True)
+    with pytest.raises(ToolTaskReply):
+        await poll(gateway_db, tool.name, binding, upstream_id)
+    assert CONNECTED[-1][1] == "Bearer account-a", "an off period alone: the poll goes on"
+
+    monkeypatch.setattr(settings, "mcp_tasks_enabled", False)
+    await authorize(gateway_db, gateway, "ann@example.com", "account-b")
+    monkeypatch.setattr(settings, "mcp_tasks_enabled", True)
+    await refused_everywhere(gateway_db, tool.name, binding, upstream_id)
 
 
 @pytest.mark.asyncio
 async def test_a_task_made_while_a_sign_in_is_half_written_stays_on_the_token_it_ran_on(gateway_db, gateway_rows, gateway_engine, monkeypatch):
-    """A sign-in as account B pauses after writing the new generation and before storing B's token. A call made in that
-    moment carries account A's token: it is bound to A's generation, never to B's. After B's token is stored, the task's
-    get, update and cancel are refused, and none opens a session."""
+    """A sign-in as account B pauses before storing B's token. A call made in that moment carries account A's token: it
+    is bound to A's generation, never to B's. After B's token is stored, the task's get, update and cancel are refused,
+    and none opens a session."""
     tool = gateway_rows("a", f"reports-{uuid.uuid4().hex[:6]}", owner="a-admin@example.com", auth_type="oauth", oauth_config=AUTHORIZATION_CODE)
     gateway = str(tool.gateway_id)
     await authorize(gateway_db, gateway, "ann@example.com", "account-a")
@@ -726,14 +759,16 @@ async def test_replacing_the_gateways_client_certificate_ends_a_running_tasks_po
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tables", ["made by Tasks earlier", "never made"])
-async def test_with_tasks_off_a_sign_in_runs_exactly_what_it_runs_without_tasks(tmp_path, monkeypatch, tables):
-    """With Tasks off, storing a fresh authorization runs no Tasks code: the same SQL statements in the same order as the
-    storage's own two steps (the team lookup, then the backend's store), no more work handed to a thread than they
-    hand, and nothing on an mcp_* table, whether or not the Tasks tables are there."""
+@pytest.mark.parametrize("switch", ["off", "on"])
+async def test_a_sign_in_runs_exactly_what_it_runs_without_tasks(tmp_path, monkeypatch, tables, switch):
+    """Storing a fresh authorization runs no Tasks code, with the switch off or on: the same SQL statements in the same
+    order as the storage's own two steps (the team lookup, then the backend's store), no more work handed to a thread
+    than they hand, and nothing on an mcp_* table, whether or not the Tasks tables are there."""
     # First-Party
     import mcpgateway.db as db_mod  # pylint: disable=import-outside-toplevel
 
     assert settings.mcp_tasks_enabled is False
+    monkeypatch.setattr(settings, "mcp_tasks_enabled", switch == "on")
     engine = create_engine(f"sqlite:///{tmp_path}/gateway.db")
     db_mod.Base.metadata.create_all(bind=engine)
     if tables == "made by Tasks earlier":
@@ -772,21 +807,8 @@ async def test_with_tasks_off_a_sign_in_runs_exactly_what_it_runs_without_tasks(
     assert inspect(engine).has_table(login_generations.name) == (tables == "made by Tasks earlier")
 
 
-@pytest.mark.asyncio
-async def test_with_tasks_on_a_sign_in_that_cant_end_running_tasks_fails(gateway_db, gateway_rows, monkeypatch):
-    tool = gateway_rows("a", f"reports-{uuid.uuid4().hex[:6]}", owner="a-admin@example.com", auth_type="oauth", oauth_config=AUTHORIZATION_CODE)
-
-    def broken(*_args, **_kwargs):
-        raise RuntimeError("the generations table can't be written")
-
-    monkeypatch.setattr("mcpgateway.services.token_storage_service.new_login_generation", broken)
-    with pytest.raises(RuntimeError):
-        await authorize(gateway_db, str(tool.gateway_id), "ann@example.com", "signed-in")
-    gateway_db.rollback()
-    assert await TokenStorageService(gateway_db).get_user_token(str(tool.gateway_id), "ann@example.com") is None, "no token was stored"
-
-
-REGISTRY_REQUESTS: list = []  # (Authorization the upstream session was opened with, method) for each request on a registry session
+REGISTRY_REQUESTS: list = []  # (session number, Authorization it was opened with, method) for each request on a registry session
+REGISTRY_OPENED: list = []  # the registry's session requests, in the order it opened sessions
 
 
 async def in_process_registry_session(req):
@@ -800,13 +822,15 @@ async def in_process_registry_session(req):
             ready.set()
             await shutdown.wait()
 
+    number = len(REGISTRY_OPENED)
+    REGISTRY_OPENED.append(req)
     owner = asyncio.create_task(own())
     await ready.wait()
     client, login = held["client"], dict(req.headers).get("Authorization")
     send = client.session._dispatcher.send_raw_request  # pylint: disable=protected-access
 
     async def recorded(method, params, opts):
-        REGISTRY_REQUESTS.append((login, method))
+        REGISTRY_REQUESTS.append((number, login, method))
         return await send(method, params, opts)
 
     client.session._dispatcher.send_raw_request = recorded  # pylint: disable=protected-access
@@ -823,6 +847,7 @@ async def test_a_task_made_on_a_reused_downstream_session_runs_on_its_own_login(
     registry = UpstreamSessionRegistry(session_factory=in_process_registry_session)
     monkeypatch.setattr("mcpgateway.services.tool_service.get_upstream_session_registry", lambda: registry)
     REGISTRY_REQUESTS.clear()
+    REGISTRY_OPENED.clear()
     tool = gateway_rows("a", f"reports-{uuid.uuid4().hex[:6]}", owner="a-admin@example.com", auth_type="oauth", oauth_config=AUTHORIZATION_CODE)
     gateway = str(tool.gateway_id)
     await authorize(gateway_db, gateway, "acct-a@accounts.test", "token-a")
@@ -838,8 +863,8 @@ async def test_a_task_made_on_a_reused_downstream_session_runs_on_its_own_login(
         await registry.close_all()
     assert CONNECTED == [], "every upstream session came from the registry"
     assert created.value.binding.upstream_login.startswith(f"stored:{gateway}:acct-b@accounts.test:")
-    calls = [request for request in REGISTRY_REQUESTS if request[1] == "tools/call"]
-    assert calls == [("Bearer token-a", "tools/call"), ("Bearer token-b", "tools/call")]
+    calls = [request for request in REGISTRY_REQUESTS if request[2] == "tools/call"]
+    assert calls == [(0, "Bearer token-a", "tools/call"), (1, "Bearer token-b", "tools/call")]
 
 
 @pytest.mark.asyncio
