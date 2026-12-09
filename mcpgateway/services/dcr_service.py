@@ -321,6 +321,10 @@ class DcrService:
             "application_type": self._application_type(redirect_uri),
             "scope": " ".join(scopes),
         }
+        if self.settings.dcr_client_logo_uri:
+            registration_request["logo_uri"] = self.settings.dcr_client_logo_uri
+        if self.settings.dcr_client_uri:
+            registration_request["client_uri"] = self.settings.dcr_client_uri
 
         pinned_target = await self._prepare_pinned_request(registration_endpoint, normalized_issuer, "DCR registration_endpoint")
 

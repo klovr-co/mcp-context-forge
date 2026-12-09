@@ -1095,6 +1095,10 @@ class Settings(  # pylint: disable=too-many-ancestors
     # Client name template
     dcr_client_name_template: str = Field(default="ContextForge ({gateway_name})", description="Template for client_name in DCR requests")
 
+    # Client branding shown on the authorization server's consent page (RFC 7591 section 2); also published in the CIMD document
+    dcr_client_logo_uri: Optional[str] = Field(default=None, description="logo_uri sent in DCR requests and the Client ID Metadata Document; unset sends none")
+    dcr_client_uri: Optional[str] = Field(default=None, description="client_uri (home page) sent in DCR requests and the Client ID Metadata Document; unset sends none")
+
     # Refresh token behavior
     dcr_request_refresh_token_when_unsupported: bool = Field(
         default=False,
