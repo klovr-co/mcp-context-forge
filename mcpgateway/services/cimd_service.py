@@ -272,6 +272,10 @@ class CimdService:
             "response_types": ["code"],
             "token_endpoint_auth_method": self.settings.cimd_token_endpoint_auth_method,
         }
+        for field, setting in (("logo_uri", "dcr_client_logo_uri"), ("client_uri", "dcr_client_uri")):
+            value = getattr(self.settings, setting, None)
+            if value:
+                doc[field] = value
         if self.settings.cimd_token_endpoint_auth_method == "private_key_jwt":
             doc["jwks_uri"] = self.jwks_uri
         return doc
