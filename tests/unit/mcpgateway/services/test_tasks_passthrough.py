@@ -578,9 +578,13 @@ async def test_an_admin_replacing_the_shared_key_ends_a_running_tasks_polls(gate
 @pytest.mark.asyncio
 @pytest.mark.parametrize("auth_type, header", [(None, "X-Upstream-Authorization"), ("none", "Authorization")],
                          ids=["X-Upstream-Authorization", "Authorization on a gateway with no credentials"])
-async def test_credentials_the_caller_sends_never_make_a_task(gateway_db, gateway_rows, auth_type, header):
+async def test_credentials_the_caller_sends_never_make_a_task(gateway_db, gateway_rows, auth_type, header, monkeypatch):
     """The caller's own upstream credentials, Bearer A and then Bearer B: neither call is a task, so no handle can
     carry one caller's task over to the other's credentials."""
+    if header == "Authorization":
+        # Since IBM #7744 the gateway's own sign-in header never passes through, so a caller's Authorization
+        # reaches the upstream only when the gateway reads its sign-in from another header.
+        monkeypatch.setattr(settings, "auth_header_name", "X-Gateway-Authorization")
     tool = gateway_rows("a", f"reports-{uuid.uuid4().hex[:6]}", owner="a-admin@example.com", auth_type=auth_type)
     for token in ("A", "B"):
         result = await invoke(gateway_db, tool.name, request_headers={header: f"Bearer {token}"})
