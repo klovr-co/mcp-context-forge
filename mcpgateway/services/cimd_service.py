@@ -349,7 +349,8 @@ class CimdService:
         """Return whether CIMD can register the gateway with ``issuer``.
 
         CIMD applies only when every guard in ``failed_guard`` passes and the
-        authorization server advertises ``client_id_metadata_document_supported``.
+        authorization server advertises ``client_id_metadata_document_supported``,
+        PKCE ``S256``, and (when it lists them) the document's token endpoint auth method.
         Any discovery failure returns ``False`` so the caller falls back to DCR.
         The reason for a ``False`` result is left in ``skip_reason``. The fetched
         authorization server metadata is left in ``as_metadata`` so callers need no second fetch.
@@ -364,7 +365,7 @@ class CimdService:
         Examples:
             >>> import asyncio
             >>> from unittest.mock import AsyncMock, Mock
-            >>> dcr = Mock(discover_as_metadata=AsyncMock(return_value={"client_id_metadata_document_supported": True}))
+            >>> dcr = Mock(discover_as_metadata=AsyncMock(return_value={"client_id_metadata_document_supported": True, "code_challenge_methods_supported": ["S256"]}))
             >>> service = CimdService(dcr)
             >>> service.settings = Mock(
             ...     cimd_enabled=True,
@@ -395,5 +396,16 @@ class CimdService:
         self.as_metadata = metadata
         if not self.supports_cimd(metadata):
             self.skip_reason = "not_advertised"
+            return False
+        # CIMD gives the server no secret, so it rests on PKCE (MCP authorization: a client refuses a server that doesn't
+        # advertise S256) and on the server taking the document's token auth method. Without both, registration is the safer path.
+        if "S256" not in (metadata.get("code_challenge_methods_supported") or []):
+            logger.warning("CIMD skipped for issuer %s: it does not advertise PKCE S256", issuer)
+            self.skip_reason = "pkce_s256_not_advertised"
+            return False
+        auth_methods = metadata.get("token_endpoint_auth_methods_supported")
+        if auth_methods is not None and self.settings.cimd_token_endpoint_auth_method not in auth_methods:
+            logger.warning("CIMD skipped for issuer %s: it does not take token endpoint auth method %s", issuer, self.settings.cimd_token_endpoint_auth_method)
+            self.skip_reason = "auth_method_not_supported"
             return False
         return True

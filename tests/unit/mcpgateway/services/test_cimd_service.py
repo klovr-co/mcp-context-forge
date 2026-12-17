@@ -18,6 +18,7 @@ import pytest
 from mcpgateway.services.cimd_service import CimdService
 
 ISSUER = "https://as.example.com"
+SUPPORTED = {"client_id_metadata_document_supported": True, "code_challenge_methods_supported": ["S256"]}
 
 
 def _settings(**overrides):
@@ -99,7 +100,7 @@ class TestIsApplicable:
 
     @pytest.mark.asyncio
     async def test_supported(self):
-        service = _service(_settings(), {"client_id_metadata_document_supported": True})
+        service = _service(_settings(), SUPPORTED)
 
         assert await service.is_applicable(ISSUER, service.redirect_uri) is True
 
@@ -116,14 +117,14 @@ class TestIsApplicable:
         [{"cimd_enabled": False}, {"app_domain": "http://gw.example.com"}, {"dcr_allowed_issuers": ["https://other.example.com"]}],
     )
     async def test_preconditions_skip_discovery(self, overrides):
-        service = _service(_settings(**overrides), {"client_id_metadata_document_supported": True})
+        service = _service(_settings(**overrides), SUPPORTED)
 
         assert await service.is_applicable(ISSUER, service.redirect_uri) is False
         service._dcr_service.discover_as_metadata.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_redirect_uri_mismatch(self, caplog):
-        service = _service(_settings(), {"client_id_metadata_document_supported": True})
+        service = _service(_settings(), SUPPORTED)
 
         with caplog.at_level("INFO", logger="mcpgateway.services.cimd_service"):
             assert await service.is_applicable(ISSUER, "https://evil.example.net/oauth/callback") is False
@@ -132,7 +133,7 @@ class TestIsApplicable:
 
     @pytest.mark.asyncio
     async def test_allowlisted_issuer(self):
-        service = _service(_settings(dcr_allowed_issuers=[f"{ISSUER}/"]), {"client_id_metadata_document_supported": True})
+        service = _service(_settings(dcr_allowed_issuers=[f"{ISSUER}/"]), SUPPORTED)
 
         assert await service.is_applicable(ISSUER, service.redirect_uri) is True
 
@@ -163,7 +164,7 @@ class TestIsApplicable:
 
     @pytest.mark.asyncio
     async def test_supported_keeps_metadata_for_reuse(self):
-        metadata = {"client_id_metadata_document_supported": True}
+        metadata = SUPPORTED
         service = _service(_settings(), metadata)
 
         assert await service.is_applicable(ISSUER, service.redirect_uri) is True
@@ -172,7 +173,7 @@ class TestIsApplicable:
 
     @pytest.mark.asyncio
     async def test_guard_skip_logs_warning(self, caplog):
-        service = _service(_settings(), {"client_id_metadata_document_supported": True})
+        service = _service(_settings(), SUPPORTED)
 
         with caplog.at_level("WARNING", logger="mcpgateway.services.cimd_service"):
             assert await service.is_applicable(ISSUER, "https://evil.example.net/oauth/callback") is False
@@ -205,7 +206,7 @@ class TestRequestRootPath:
         cfg = _settings()
         with patch("mcpgateway.routers.oauth_router.settings", cfg), patch("mcpgateway.utils.paths.settings", cfg):
             redirect = _default_redirect_uri(request)
-            service = _service(cfg, {"client_id_metadata_document_supported": True}, root_path=resolve_root_path(request))
+            service = _service(cfg, SUPPORTED, root_path=resolve_root_path(request))
 
         assert redirect == service.redirect_uri
         assert await service.is_applicable(ISSUER, redirect) is True

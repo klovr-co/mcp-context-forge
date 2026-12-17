@@ -6810,7 +6810,8 @@ class TestCimdIntegration:
         fake_dcr.discover_as_metadata = AsyncMock(return_value={
             "authorization_endpoint": "https://mock-as.example.com/auth",
             "token_endpoint": "https://mock-as.example.com/token",
-            "client_id_metadata_document_supported": True
+            "client_id_metadata_document_supported": True,
+            "code_challenge_methods_supported": ["S256"],
         })
 
         # Mock settings for CimdService to ensure client_id and redirect_uri are https:// and match
