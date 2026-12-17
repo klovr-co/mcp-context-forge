@@ -25,7 +25,13 @@ CIMD = {"client_id_metadata_document_supported": True}
         ({}, {}, False, "pkce_s256_not_advertised"),
         ({"code_challenge_methods_supported": ["plain"]}, {}, False, "pkce_s256_not_advertised"),
         ({"code_challenge_methods_supported": None}, {}, False, "pkce_s256_not_advertised"),
+        ({"code_challenge_methods_supported": True}, {}, False, "pkce_s256_not_advertised"),
+        ({"code_challenge_methods_supported": "S256"}, {}, False, "pkce_s256_not_advertised"),
+        ({"code_challenge_methods_supported": {"S256": False}}, {}, False, "pkce_s256_not_advertised"),
         ({"code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["client_secret_basic"]}, {}, False, "auth_method_not_supported"),
+        ({"code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": 0}, {}, False, "auth_method_not_supported"),
+        ({"code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": "none"}, {}, False, "auth_method_not_supported"),
+        ({"code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": {"none": False}}, {}, False, "auth_method_not_supported"),
         ({"code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": []}, {}, False, "auth_method_not_supported"),
         (
             {"code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none"]},

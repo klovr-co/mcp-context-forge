@@ -399,12 +399,14 @@ class CimdService:
             return False
         # CIMD gives the server no secret, so it rests on PKCE (MCP authorization: a client refuses a server that doesn't
         # advertise S256) and on the server taking the document's token auth method. Without both, registration is the safer path.
-        if "S256" not in (metadata.get("code_challenge_methods_supported") or []):
+        # The metadata is the server's own JSON: only a list counts (a string would match "S256" as a substring).
+        pkce_methods = metadata.get("code_challenge_methods_supported")
+        if not isinstance(pkce_methods, list) or "S256" not in pkce_methods:
             logger.warning("CIMD skipped for issuer %s: it does not advertise PKCE S256", issuer)
             self.skip_reason = "pkce_s256_not_advertised"
             return False
         auth_methods = metadata.get("token_endpoint_auth_methods_supported")
-        if auth_methods is not None and self.settings.cimd_token_endpoint_auth_method not in auth_methods:
+        if auth_methods is not None and (not isinstance(auth_methods, list) or self.settings.cimd_token_endpoint_auth_method not in auth_methods):
             logger.warning("CIMD skipped for issuer %s: it does not take token endpoint auth method %s", issuer, self.settings.cimd_token_endpoint_auth_method)
             self.skip_reason = "auth_method_not_supported"
             return False
