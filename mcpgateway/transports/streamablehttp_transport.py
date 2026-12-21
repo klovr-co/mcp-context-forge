@@ -2051,6 +2051,30 @@ def _truthy_is_error(result: Any) -> bool:
     return getattr(result, "is_error", False) is True or getattr(result, "isError", False) is True
 
 
+# Keys a client puts in _meta for its own bookkeeping, of no use to the server it calls. Dropped on arrival, so
+# neither the _meta limits nor an upstream sees them. Codex's turn metadata nests past the depth limit and carries
+# the local repo path, git remotes, HEAD and dirty state (openai/codex#64587).
+CLIENT_PRIVATE_META_KEYS = frozenset({"x-codex-turn-metadata"})
+
+
+def _request_meta(meta: Any) -> Dict[str, Any]:
+    """Return a request's ``_meta`` as a new dict, without :data:`CLIENT_PRIVATE_META_KEYS`.
+
+    Args:
+        meta: ``ctx.meta`` of the SDK request context: MCP 2.0's ``RequestParamsMeta`` is a
+            TypedDict; a model-shaped meta (tests inject Pydantic objects) is dumped.
+
+    Returns:
+        Dict[str, Any]: The ``_meta`` keys to validate and forward.
+
+    Examples:
+        >>> _request_meta({"callId": "c1", "x-codex-turn-metadata": {"workspaces": {"/repo": {"has_changes": True}}}})
+        {'callId': 'c1'}
+    """
+    meta_data = meta if isinstance(meta, dict) else meta.model_dump()
+    return {key: value for key, value in meta_data.items() if key not in CLIENT_PRIVATE_META_KEYS}
+
+
 def _reject_invalid_meta(meta_data: Optional[Dict[str, Any]]) -> None:
     """Reject request ``_meta`` that exceeds the configured limits (CWE-400).
 
@@ -2326,9 +2350,7 @@ async def call_tool(
     try:
         ctx = mcp_app.request_context  # pylint: disable=no-member
         if ctx and ctx.meta is not None:
-            # MCP 2.0 RequestParamsMeta is a TypedDict (no model_dump); tolerate
-            # legacy model-shaped meta for tests that inject a Pydantic object.
-            meta_data = dict(ctx.meta) if isinstance(ctx.meta, dict) else ctx.meta.model_dump()
+            meta_data = _request_meta(ctx.meta)
         if ctx:
             mrtr_allowed, inbound_input_responses, inbound_request_state, client_capabilities = _mrtr_intake(ctx)
     except LookupError:
@@ -3297,9 +3319,7 @@ async def get_prompt(prompt_id: str, arguments: dict[str, str] | None = None) ->
     try:
         ctx = mcp_app.request_context  # pylint: disable=no-member
         if ctx and ctx.meta is not None:
-            # MCP 2.0 RequestParamsMeta is a TypedDict (no model_dump); tolerate
-            # legacy model-shaped meta for tests that inject a Pydantic object.
-            meta_data = dict(ctx.meta) if isinstance(ctx.meta, dict) else ctx.meta.model_dump()
+            meta_data = _request_meta(ctx.meta)
         mrtr_allowed, input_responses, request_state, client_capabilities = _mrtr_intake(ctx)
     except LookupError:
         # request_context might not be active in some edge cases (e.g. tests)
@@ -3516,9 +3536,7 @@ async def read_resource(resource_uri: str) -> Union[str, bytes, List[Any], types
     try:
         ctx = mcp_app.request_context  # pylint: disable=no-member
         if ctx and ctx.meta is not None:
-            # MCP 2.0 RequestParamsMeta is a TypedDict (no model_dump); tolerate
-            # legacy model-shaped meta for tests that inject a Pydantic object.
-            meta_data = dict(ctx.meta) if isinstance(ctx.meta, dict) else ctx.meta.model_dump()
+            meta_data = _request_meta(ctx.meta)
         mrtr_allowed, input_responses, request_state, client_capabilities = _mrtr_intake(ctx)
     except LookupError:
         # request_context might not be active in some edge cases (e.g. tests)
