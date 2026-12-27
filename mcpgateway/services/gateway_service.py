@@ -116,6 +116,7 @@ from mcpgateway.db import (
     ToolMetric,
 )
 from mcpgateway.db import Gateway as DbGateway
+from mcpgateway.db import OAuthToken
 from mcpgateway.db import Prompt as DbPrompt
 from mcpgateway.db import Resource as DbResource
 from mcpgateway.db import Server as DbServer
@@ -174,6 +175,7 @@ from mcpgateway.utils.create_slug import build_gateway_tool_invocation_name, slu
 from mcpgateway.utils.display_name import generate_display_name
 from mcpgateway.utils.error_formatter import PublicValidationError, unexpected_error_detail
 from mcpgateway.utils.internal_http import internal_loopback_base_url
+from mcpgateway.utils.login_identity import without_login_identity
 from mcpgateway.utils.mcp_proxy_client import mcp_proxy_client
 from mcpgateway.utils.oauth_errors import oauth_failure, response_oauth_code
 from mcpgateway.utils.pagination import unified_paginate
@@ -3358,6 +3360,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 prompts=prompts,
                 created_via="oauth",
                 stale_created_via_values=MCP_SYNC_CREATED_VIA_VALUES,
+                fetched_as=app_user_email,
             )
 
             skip_stale_cleanup = not tools and not resources and not prompts
@@ -7795,9 +7798,17 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         include_prompts: bool = True,
         project_gateway_rename: bool = False,
         stale_created_via_values: Optional[Set[str]] = None,
+        fetched_as: Optional[str] = None,
     ) -> GatewayCatalogSyncResult:
-        """Update/create fetched catalog rows inside caller transaction."""
+        """Update/create fetched catalog rows inside caller transaction.
+
+        ``fetched_as`` is the user whose own stored login fetched the catalog; that login's id and email are not saved.
+        """
         tools = [tool for tool in tools if tool is not None]
+        if fetched_as:
+            upstream_id = db.execute(select(OAuthToken.user_id).where(OAuthToken.gateway_id == gateway.id, OAuthToken.app_user_email == fetched_as)).scalar_one_or_none()
+            for tool in tools:
+                tool.description = without_login_identity(tool.description, [upstream_id, fetched_as])
         existing_tools_by_original_name = {tool.original_name: tool for tool in gateway.tools}
         refusals = self._validation_refusals(
             tools,
@@ -8301,6 +8312,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 created_via=created_via,
                 include_resources=include_resources,
                 include_prompts=include_prompts,
+                fetched_as=user_email if created_via == "manual_refresh" and is_auth_code_gateway and not has_passthrough_authorization else None,
             )
 
             # Count per-type updates
