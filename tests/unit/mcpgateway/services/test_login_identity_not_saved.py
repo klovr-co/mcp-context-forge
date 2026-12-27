@@ -140,6 +140,20 @@ async def test_a_login_that_changes_while_the_upstream_answers_is_still_taken_ou
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fetch", [_sign_in, _refresh])
+@pytest.mark.parametrize("token_of", [SLACK_ID, "U0NEWACCT11"])
+async def test_a_login_that_changes_while_its_token_is_read_is_still_taken_out(db, fetch, token_of):
+    async def token_read_as_the_account_changes(*_args, **_kwargs):
+        db.query(OAuthToken).filter_by(app_user_email=PERSON).one().user_id = "U0NEWACCT11"
+        db.commit()
+        return "opaque"
+
+    with patch("mcpgateway.services.token_storage_service.TokenStorageService.get_user_token", token_read_as_the_account_changes):
+        saved = await (_sign_in(db, upstream_id=token_of) if fetch is _sign_in else _refresh(db, lambda **_: _answer(token_of), user_email=PERSON))
+    assert saved == CLEAN
+
+
+@pytest.mark.asyncio
 async def test_a_list_already_saved_with_someones_id_is_cleaned_by_the_next_sign_in(db):
     gateway = db.get(DbGateway, "gw-1")
     for name, old in _texts(SLACK_ID, PERSON).items():

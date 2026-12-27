@@ -3259,6 +3259,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             # Look up is_admin flag (safe DB query — not for scoping, only for user_context)
             user = db.execute(select(DbEmailUser).where(DbEmailUser.email == app_user_email)).scalar_one_or_none()
             is_admin = user.is_admin if user else False
+            login_identifiers = self._login_identifiers(db, gateway.id, app_user_email)
 
             if teams is None:
                 # Admin UI flow: check ONLY shared path
@@ -3296,7 +3297,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 SecurityValidator.sanitize_log_message(token_source),
             )
 
-            login_identifiers = self._login_identifiers(db, gateway.id, app_user_email)
+            login_identifiers += self._login_identifiers(db, gateway.id, app_user_email)
 
             # Validate JWT claims (audience, scopes, issuer) before forwarding token.
             # Mirrors the validation in _resolve_auth_code_refresh_headers so the two
@@ -7950,10 +7951,11 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         )
 
     @staticmethod
-    def _login_identifiers(db: Session, gateway_id: str, user_email: str) -> List[str]:
+    def _login_identifiers(db: Session, gateway_id: str, user_email: Optional[str]) -> List[str]:
         """Return the upstream id and the email of a person's stored login, or nothing when they have none.
 
-        Read together with the token: by the time the upstream has answered, the person may have signed in as someone else.
+        Call it on both sides of reading the token and keep both answers: the person may sign in as someone else, or out,
+        at any moment, and the token belongs to one of the two.
         """
         logins = list(db.scalars(select(OAuthToken.user_id).where(OAuthToken.gateway_id == gateway_id, OAuthToken.app_user_email == user_email)))
         return [*logins, user_email] if logins else []
@@ -8226,7 +8228,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         # upstream token, independent of gateway.auth_type.
         has_passthrough_authorization = pre_auth_headers and any(k.lower() == "authorization" for k in pre_auth_headers)
 
-        login_identifiers: Sequence[str] = ()
+        login_identifiers: List[str] = []
 
         # Fetch tools/resources/prompts from MCP server (no DB connection held)
         try:
@@ -8236,6 +8238,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 # return in _initialize_gateway, so the refresh reaches the MCP server instead
                 # of silently returning empty lists. An explicit caller-supplied Authorization
                 # header (checked above) always takes precedence over this OAuth lookup.
+                with fresh_db_session() as db:
+                    login_identifiers += self._login_identifiers(db, gateway_id, user_email)
                 oauth_result = await self._resolve_auth_code_refresh_headers(
                     gateway_id=gateway_id,
                     gateway_name=gateway_name,
@@ -8246,7 +8250,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 )
                 pre_auth_headers = {**(pre_auth_headers or {}), **oauth_result.headers}
                 with fresh_db_session() as db:
-                    login_identifiers = self._login_identifiers(db, gateway_id, user_email)
+                    login_identifiers += self._login_identifiers(db, gateway_id, user_email)
 
             # Decrypt client_key for refresh initialization
             _refresh_key = refresh_client_key
