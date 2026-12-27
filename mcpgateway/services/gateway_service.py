@@ -7805,10 +7805,10 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         ``fetched_as`` is the user whose own stored login fetched the catalog; that login's id and email are not saved.
         """
         tools = [tool for tool in tools if tool is not None]
-        if fetched_as:
-            upstream_id = db.execute(select(OAuthToken.user_id).where(OAuthToken.gateway_id == gateway.id, OAuthToken.app_user_email == fetched_as)).scalar_one_or_none()
+        logins = list(db.scalars(select(OAuthToken.user_id).where(OAuthToken.gateway_id == gateway.id, OAuthToken.app_user_email == fetched_as))) if fetched_as else []
+        if logins:
             for tool in tools:
-                tool.description = without_login_identity(tool.description, [upstream_id, fetched_as])
+                tool.description = without_login_identity(tool.description, [*logins, fetched_as])
         existing_tools_by_original_name = {tool.original_name: tool for tool in gateway.tools}
         refusals = self._validation_refusals(
             tools,
