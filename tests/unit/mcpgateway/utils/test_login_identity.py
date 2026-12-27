@@ -19,10 +19,21 @@ def test_the_email_goes_too_whatever_its_case():
     assert without_login_identity("Signed in as Xian@Acme.example.", [SLACK_ID, "xian@acme.example"]) == f"Signed in as {SIGNED_IN_USER}."
 
 
-@pytest.mark.parametrize("text", [f"{SLACK_ID}X", f"A{SLACK_ID}", f"{SLACK_ID}_2", "Use U0ABC12345", "", None])
+@pytest.mark.parametrize("text", [f"{SLACK_ID}X", f"A{SLACK_ID}", f"{SLACK_ID}_2", SLACK_ID.lower(), "Use U0ABC12345", "", None])
 def test_other_text_is_left_alone(text):
     assert without_login_identity(text, [SLACK_ID]) == text
 
 
-def test_an_id_too_short_to_tell_from_a_word_is_left_alone():
-    assert without_login_identity("Returns the first 100 users", ["100", "first", "", None]) == "Returns the first 100 users"
+@pytest.mark.parametrize("text", ["ops.xian@acme.example", "xian@acme.example.org", "big-xian@acme.example"])
+def test_a_longer_email_address_is_left_alone(text):
+    assert without_login_identity(text, ["xian@acme.example"]) == text
+
+
+def test_an_id_that_starts_an_email_address_does_not_cut_it():
+    assert without_login_identity("alice1 is alice1@other.example", ["alice1", "alice1@acme.example"]) == f"{SIGNED_IN_USER} is alice1@other.example"
+    assert without_login_identity("As alice1@acme.example", ["alice1", "alice1@acme.example"]) == f"As {SIGNED_IN_USER}"
+
+
+def test_an_id_that_reads_as_a_word_is_left_alone():
+    text = "The channel name is required. Returns the first 100 users, or unknown_user."
+    assert without_login_identity(text, ["channel", "first", "100", "unknown_user", "", None]) == text

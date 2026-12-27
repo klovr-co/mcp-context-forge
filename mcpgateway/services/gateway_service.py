@@ -55,7 +55,7 @@ import socket
 import ssl
 import tempfile
 import time
-from typing import Any, AsyncGenerator, Awaitable, Callable, cast, Dict, List, Literal, Optional, Set, TYPE_CHECKING, Union
+from typing import Any, AsyncGenerator, Awaitable, Callable, cast, Dict, List, Literal, Optional, Sequence, Set, TYPE_CHECKING, Union
 from urllib.parse import urlparse, urlsplit, urlunparse, urlunsplit
 import uuid
 
@@ -3296,6 +3296,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 SecurityValidator.sanitize_log_message(token_source),
             )
 
+            login_identifiers = self._login_identifiers(db, gateway.id, app_user_email)
+
             # Validate JWT claims (audience, scopes, issuer) before forwarding token.
             # Mirrors the validation in _resolve_auth_code_refresh_headers so the two
             # call sites cannot drift on claim-validation behaviour.
@@ -3360,7 +3362,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 prompts=prompts,
                 created_via="oauth",
                 stale_created_via_values=MCP_SYNC_CREATED_VIA_VALUES,
-                fetched_as=app_user_email,
+                login_identifiers=login_identifiers,
             )
 
             skip_stale_cleanup = not tools and not resources and not prompts
@@ -7798,17 +7800,16 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         include_prompts: bool = True,
         project_gateway_rename: bool = False,
         stale_created_via_values: Optional[Set[str]] = None,
-        fetched_as: Optional[str] = None,
+        login_identifiers: Sequence[str] = (),
     ) -> GatewayCatalogSyncResult:
         """Update/create fetched catalog rows inside caller transaction.
 
-        ``fetched_as`` is the user whose own stored login fetched the catalog; that login's id and email are not saved.
+        ``login_identifiers`` name the person whose own login fetched the catalog; tool descriptions are saved without them.
         """
         tools = [tool for tool in tools if tool is not None]
-        logins = list(db.scalars(select(OAuthToken.user_id).where(OAuthToken.gateway_id == gateway.id, OAuthToken.app_user_email == fetched_as))) if fetched_as else []
-        if logins:
+        if login_identifiers:
             for tool in tools:
-                tool.description = without_login_identity(tool.description, [*logins, fetched_as])
+                tool.description = without_login_identity(tool.description, login_identifiers)
         existing_tools_by_original_name = {tool.original_name: tool for tool in gateway.tools}
         refusals = self._validation_refusals(
             tools,
@@ -7947,6 +7948,15 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
             resources_removed=resources_removed,
             prompts_removed=prompts_removed,
         )
+
+    @staticmethod
+    def _login_identifiers(db: Session, gateway_id: str, user_email: str) -> List[str]:
+        """Return the upstream id and the email of a person's stored login, or nothing when they have none.
+
+        Read together with the token: by the time the upstream has answered, the person may have signed in as someone else.
+        """
+        logins = list(db.scalars(select(OAuthToken.user_id).where(OAuthToken.gateway_id == gateway_id, OAuthToken.app_user_email == user_email)))
+        return [*logins, user_email] if logins else []
 
     async def _resolve_auth_code_refresh_headers(
         self,
@@ -8216,6 +8226,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
         # upstream token, independent of gateway.auth_type.
         has_passthrough_authorization = pre_auth_headers and any(k.lower() == "authorization" for k in pre_auth_headers)
 
+        login_identifiers: Sequence[str] = ()
+
         # Fetch tools/resources/prompts from MCP server (no DB connection held)
         try:
             if created_via == "manual_refresh" and is_auth_code_gateway and not has_passthrough_authorization:
@@ -8233,6 +8245,8 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                     user_context=user_context,
                 )
                 pre_auth_headers = {**(pre_auth_headers or {}), **oauth_result.headers}
+                with fresh_db_session() as db:
+                    login_identifiers = self._login_identifiers(db, gateway_id, user_email)
 
             # Decrypt client_key for refresh initialization
             _refresh_key = refresh_client_key
@@ -8312,7 +8326,7 @@ class GatewayService(BaseService):  # pylint: disable=too-many-instance-attribut
                 created_via=created_via,
                 include_resources=include_resources,
                 include_prompts=include_prompts,
-                fetched_as=user_email if created_via == "manual_refresh" and is_auth_code_gateway and not has_passthrough_authorization else None,
+                login_identifiers=login_identifiers,
             )
 
             # Count per-type updates
